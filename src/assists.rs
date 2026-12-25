@@ -145,6 +145,8 @@ fn statement(node: Node) -> Option<(Node, bool)> {
         match parent.kind() {
             "case_item" | "function_definition" | "heredoc_redirect" => return None,
             "list" | "pipeline" => first &= parent.named_child(0) == Some(at),
+            // Of a condition of several commands, only the first runs before anything else.
+            "if_statement" => first &= parent.named_child(0) == Some(at),
             "while_statement" | "c_style_for_statement" | "elif_clause" => first = false,
             _ => {}
         }
@@ -503,13 +505,20 @@ fn extract_function(
                             safe = false
                         }
                         // What these declare would be the new function's too.
-                        Some("source" | "." | "load" | "eval") => safe = false,
+                        Some("source" | "." | "load" | "eval" | "builtin") => safe = false,
+                        Some("command") => {
+                            safe &= functions::arguments(node).first().is_some_and(|first| {
+                                matches!(document.source(*first), "-v" | "-V")
+                            });
+                        }
                         Some("break" | "continue") => {
                             safe &= syntax::ancestor(
                                 node,
                                 &["for_statement", "while_statement", "c_style_for_statement"],
                             )
-                            .is_some_and(|lines| lines.start_position() >= selection.start);
+                            .is_some_and(|lines| lines.start_position() >= selection.start)
+                                // `break 2` may be meant for a loop outside.
+                                && functions::arguments(node).is_empty();
                         }
                         _ => {}
                     }
@@ -710,6 +719,14 @@ fn inline(workspace: &Workspace, uri: &Url, document: &Document, point: Point) -
     if replaced.is_empty() || !replaced.iter().all(follows) {
         return None;
     }
+    // The assignment leaves a status of its own, and before `&` it sets nothing here.
+    let next = whole.next_named_sibling()?;
+    if whole.next_sibling().is_some_and(|next| next.kind() == "&")
+        || reads_status(next, document)
+        || calls_reader(workspace, uri, document, next)
+    {
+        return None;
+    }
     let splits = mentions(workspace, uri, &["IFS"]);
     let changes = |node: &Node| {
         let (before, after) = (
@@ -893,7 +910,10 @@ fn rewrites(
 fn double_brackets(document: &Document, node: Node) -> Option<Assist> {
     let text = document.source(node);
     let inner = text.strip_prefix('[')?.strip_suffix(']')?;
-    if inner.contains('\\') || document.text().contains("nocasematch") {
+    if functions::is_many(node, document)
+        || inner.contains('\\')
+        || document.text().contains("nocasematch")
+    {
         return None;
     }
     // Unquoted, `[` splits a word and looks for files where `[[` takes it as it is or as a
@@ -932,7 +952,8 @@ fn double_brackets(document: &Document, node: Node) -> Option<Assist> {
     })
 }
 
-/// `local a=$(b)` as two commands, so that the status of `b` is not lost.
+/// `local a=$(b)` as two commands, so that the status of `b` is not lost. That is what it is for,
+/// so it is offered where `set -e` then stops the script too.
 fn split_declaration(
     workspace: &Workspace,
     uri: &Url,
@@ -963,6 +984,8 @@ fn split_declaration(
         let within = words(document.source(function)).filter(|word| *word == name);
         let everywhere = words(document.text()).filter(|word| *word == name);
         if is_environment(name)
+            || reads_status(value, document)
+            || calls_reader(workspace, uri, document, value)
             || words(document.source(value)).any(|word| word == name)
             || (calls && within.count() != everywhere.count())
         {

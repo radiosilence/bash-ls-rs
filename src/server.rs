@@ -49,6 +49,9 @@ enum Event {
 /// Sets how much is logged, once the configuration says.
 pub type SetLevel = Box<dyn Fn(LogLevel)>;
 
+/// The endings of the files the editor is asked to watch.
+const WATCHED: [&str; 5] = ["sh", "bash", "inc", "command", "bats"];
+
 pub fn run(connection: Connection, set_level: SetLevel) -> Result<()> {
     let (id, params) = connection.initialize_start()?;
     let params: InitializeParams =
@@ -266,7 +269,7 @@ impl Server {
                 id: "scripts".into(),
                 method: "workspace/didChangeWatchedFiles".into(),
                 register_options: Some(json!({
-                    "watchers": [{ "globPattern": "**/*.{sh,bash,inc,command,bats}" }],
+                    "watchers": [{ "globPattern": format!("**/*.{{{}}}", WATCHED.join(",")) }],
                 })),
             };
             self.request(
@@ -424,7 +427,22 @@ impl Server {
             "workspace/didChangeWatchedFiles" => {
                 let DidChangeWatchedFilesParams { changes } = serde_json::from_value(params)?;
                 let (mut appeared, mut moved) = (false, false);
+                let mut stale: HashSet<Url> = HashSet::new();
+                // A sourced file can have any name, and the editor watches only some.
+                let unwatched: Vec<Url> = (self.workspace.scripts())
+                    .filter(|(uri, _)| {
+                        !WATCHED
+                            .iter()
+                            .any(|end| uri.path().ends_with(&format!(".{end}")))
+                    })
+                    .map(|(uri, _)| uri.clone())
+                    .collect();
+                for uri in unwatched {
+                    self.workspace.refresh(&uri);
+                    stale.insert(uri);
+                }
                 for change in changes {
+                    stale.insert(change.uri.clone());
                     moved |= change.typ != FileChangeType::CHANGED;
                     if self.workspace.get(&change.uri).is_some() {
                         self.workspace.refresh(&change.uri);
@@ -433,8 +451,18 @@ impl Server {
                     }
                 }
                 if moved {
-                    for uri in self.workspace.resolve() {
-                        self.check(&uri);
+                    stale.extend(self.workspace.resolve());
+                }
+                // ShellCheck reads what a script sources too.
+                let open: Vec<Url> = (self.open.keys())
+                    .filter(|uri| {
+                        (self.workspace.visible_from(uri).iter()).any(|uri| stale.contains(uri))
+                    })
+                    .cloned()
+                    .collect();
+                if self.configured {
+                    for uri in &open {
+                        self.check(uri);
                     }
                 }
                 // Which files count as scripts is for the search to say.

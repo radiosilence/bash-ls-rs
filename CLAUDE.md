@@ -53,7 +53,7 @@ One loop in `src/server.rs` owns every script, parses it and answers from it. Wh
 - **What bash-language-server answers is answered alike**, but for references and highlights, unless `DIFFERENCES` in `tests/server/reference.rs` gives the reason. An entry that no longer differs fails too.
 - **Settings keep bash-language-server's names and variables**, so an editor set up for it needs no change.
 - **A program that is missing or fails costs only its own feature.**
-- **A refactoring that might change what a script does is not offered.** `tests/server/analysis.rs` runs each script before and after.
+- **A refactoring that might change what a script does is not offered.** `tests/server/analysis.rs` runs each script before and after. The exception is splitting `local x=$(…)`, whose purpose is that a failure is no longer hidden.
 - **A script can be part of another file.** kakehashi then gives it an empty first line and its indentation there, so an edit goes on a line the script has, indented like it.
 - **ShellCheck's rules are never copied here.** It is GPL and this is MIT; it stays a program that is run.
 - **The release archive names are a contract with whatever downloads them**: `bash-ls-rs-<target>.tar.gz`, or `.zip` on Windows.

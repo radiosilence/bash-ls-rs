@@ -27,6 +27,41 @@ Everything bash-language-server does, and:
 
 It works on scripts inside other files too, through [kakehashi](https://github.com/atusy/kakehashi) or its [extension for Zed](https://github.com/radiosilence/zed-kakehashi).
 
+## Speed
+
+Medians on an M1 Pro against bash-language-server 5.8.1, both with ShellCheck 0.12.0. The requests are for a script of 3,000 lines with 300 functions.
+
+| | bash-language-server | bash-ls-rs |
+| --- | ---: | ---: |
+| Start | 176 ms | 4 ms |
+| Memory | 230 MB | 12 MB |
+| From an edit to ShellCheck's findings, 10 lines | 543 ms | 38 ms |
+| The same, 300 lines | 653 ms | 136 ms |
+| Completion | 17 ms | 1.7 ms |
+| Go to definition | 17 ms | 1.7 ms |
+| References | 18 ms | 1.9 ms |
+| Outline | 20 ms | 4.3 ms |
+| Rename | 4.8 ms | 1.3 ms |
+
+Most of the time to findings is ShellCheck's own. bash-language-server also waits 500 ms after each edit; this server starts at once and stops the run an edit makes useless. `python3 tests/bench.py` measures it again.
+
+## Capabilities
+
+As each server lists them when it starts.
+
+| | bash-language-server | bash-ls-rs |
+| --- | :-: | :-: |
+| Completion, hover, definition, references, highlights | ✓ | ✓ |
+| Rename, formatting, outline, workspace symbols | ✓ | ✓ |
+| ShellCheck's findings and fixes | ✓ | ✓ |
+| Changes sent in part rather than as the whole file | | ✓ |
+| Signature help, inlay hints | | ✓ |
+| Call hierarchy, document links | | ✓ |
+| Refactoring | | ✓ |
+| Updating `source` when a file moves | | ✓ |
+| Semantic tokens, folding, selection ranges | | ✓ |
+| Formatting a selection | | ✓ |
+
 ## Installing
 
 ```sh
@@ -71,6 +106,7 @@ With [bash-completion](https://github.com/scop/bash-completion) installed, a com
 
 - References and highlights are those of the one variable or function at the cursor. bash-language-server gives every use of the name.
 - `source "$(dirname "$0")/lib.sh"` is followed, as `source "$folder/lib.sh"` is by both.
+- A sourced file that does not end in `.sh`, `.bash`, `.inc`, `.command` or `.bats` is read again when one that does changes, or when it is opened.
 - There is no `explainshellEndpoint`: hover shows man pages and `help`, and never sends a command to a website.
 - A `bashIde` setting changes only itself. In bash-language-server, sending any of them puts the rest back to their defaults, whatever the environment says.
 - Formatting edits the lines that change instead of replacing the file, which keeps the cursor and folds where they are.

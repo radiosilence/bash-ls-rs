@@ -109,9 +109,8 @@ fn rewritten(
         // Whichever folder makes the path work now is the one it is relative to.
         let base = match written.folder {
             Folder::None | Folder::Own if in_folder => script.to,
-            // What an expansion holds is not known, except that moving this script leaves it alone.
-            Folder::Unknown if in_folder && script.from == script.to => script.from,
-            _ => in_root?,
+            Folder::Own => return None,
+            Folder::None => in_root?,
         };
         let relative = crate::completion::relative_path(base, &new);
         match written.folder {
@@ -123,7 +122,7 @@ fn rewritten(
                 format!("./{relative}")
             }
             Folder::None => relative,
-            Folder::Own | Folder::Unknown => format!("/{relative}"),
+            Folder::Own => format!("/{relative}"),
         }
     };
     if new == path {
@@ -164,8 +163,6 @@ enum Folder {
     None,
     /// An expansion that is the folder of the script it is in.
     Own,
-    /// Some other expansion.
-    Unknown,
 }
 
 fn written(document: &Document, source: &Source, is_sourced: bool) -> Option<Written> {
@@ -195,11 +192,10 @@ fn written(document: &Document, source: &Source, is_sourced: bool) -> Option<Wri
     } else {
         first
     };
-    let folder = if is_own_folder(expansion, document, is_sourced) {
-        Folder::Own
-    } else {
-        Folder::Unknown
-    };
+    // Any other folder is not known, so neither is what the path would become.
+    if !is_own_folder(expansion, document, is_sourced) {
+        return None;
+    }
     let (bytes, in_quotes) = if argument.kind() == "string" {
         (expansion.end_byte()..whole.end - 1, true)
     } else {
@@ -213,20 +209,45 @@ fn written(document: &Document, source: &Source, is_sourced: bool) -> Option<Wri
     let path = &document.text()[bytes.clone()];
     (path.starts_with('/') && !path.contains(['"', '\'', '$', '`', '\\'])).then_some(Written {
         bytes,
-        folder,
+        folder: Folder::Own,
         in_quotes,
         in_comment: false,
     })
 }
 
+/// Whether `text` is one of the ways to write the folder of the script it is in, such as
+/// `$(cd "$(dirname "$0")" && pwd)`. Anything else may be some other folder.
+fn is_folder_of_script(text: &str, is_sourced: bool) -> bool {
+    let mut text = text.replace(['"', '\''], "");
+    for noise in [" --", "CDPATH= ", " -P", ">/dev/null", "2>&1", "1>", "&>"] {
+        text = text.replace(noise, "");
+    }
+    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut scripts = vec!["${BASH_SOURCE[0]}", "${BASH_SOURCE}", "$BASH_SOURCE"];
+    if !is_sourced {
+        scripts.extend(["${BASH_SOURCE[0]:-$0}", "${BASH_SOURCE:-$0}", "${0}", "$0"]);
+    }
+    for script in scripts {
+        text = text.replace(script, "FILE");
+        let start = script.trim_start_matches(['$', '{']).trim_end_matches('}');
+        text = text.replace(&format!("${{{start}%/*}}"), "FOLDER");
+    }
+    for (from, to) in [
+        ("$(readlink -f FILE)", "FILE"),
+        ("$(realpath FILE)", "FILE"),
+        ("$(dirname FILE)", "FOLDER"),
+        ("$(cd FOLDER && pwd)", "FOLDER"),
+        ("$(cd FOLDER; pwd)", "FOLDER"),
+    ] {
+        text = text.replace(from, to);
+    }
+    text == "FOLDER"
+}
+
 /// Whether an expansion is worked out from where its script is, or is a variable only ever set to
 /// that.
 fn is_own_folder(expansion: Node, document: &Document, is_sourced: bool) -> bool {
-    let says_so = |text: &str| {
-        (text.contains("BASH_SOURCE")
-            || (!is_sourced && (text.contains("$0") || text.contains("${0"))))
-            && !text.contains("..")
-    };
+    let says_so = |text: &str| is_folder_of_script(text, is_sourced);
     if says_so(document.source(expansion)) {
         return true;
     }
@@ -407,5 +428,33 @@ pub fn untilde(path: &str) -> PathBuf {
             .unwrap_or_default()
             .join(rest.trim_start_matches('/')),
         None => PathBuf::from(path),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scripts_own_folder_is_told_from_others() {
+        for own in [
+            r#"$(dirname "$0")"#,
+            "${0%/*}",
+            r#"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"#,
+            r#"$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd -P)"#,
+            r#"$(dirname "$(readlink -f "$0")")"#,
+        ] {
+            assert!(is_folder_of_script(own, false), "{own}");
+        }
+        for other in [
+            r#"$(dirname "$(dirname "$0")")"#,
+            r#"$(cd "$(dirname "$0")/.." && pwd)"#,
+            r#"$(cd "$(dirname "$0")" && pwd)/lib"#,
+            "$(brew --prefix)",
+        ] {
+            assert!(!is_folder_of_script(other, false), "{other}");
+        }
+        assert!(!is_folder_of_script("${0%/*}", true));
+        assert!(is_folder_of_script("${BASH_SOURCE[0]%/*}", true));
     }
 }

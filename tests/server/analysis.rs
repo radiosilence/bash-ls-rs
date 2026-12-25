@@ -203,6 +203,7 @@ fn a_value_that_depends_on_where_it_is_is_not_extracted() {
         "echo \"${b:-«$(date)»}\"\n",
         "echo $((i++)) «\"$i\"»\n",
         "[[ -n $a && -n «$(date)» ]]\n",
+        "if read -r x; [ -n «\"$x\"» ]; then :; fi\n",
         // An assignment has a status of its own.
         "#!/bin/bash\nset -eu\necho «\"$(false)\"»\n",
         "echo «\"$(false)\"»\n",
@@ -264,6 +265,9 @@ fn commands_that_need_their_place_are_not_extracted() {
         "false\n«echo $?»\n",
         "«false | true»\necho \"${PIPESTATUS[0]}\"\n",
         "«. ./a.sh»\n",
+        "f() {\n  «command shift»\n}\n",
+        "f() {\n  «builtin local x=1»\n}\n",
+        "while :; do\n  «for i in 1; do break 2; done»\ndone\n",
         "trap 'echo err' ERR\n«false»\n",
         "f() {\n  local x=1\n  «unset x»\n}\n",
     ] {
@@ -295,6 +299,8 @@ fn a_variable_set_once_is_inlined() {
         "show() { echo $x; }\nf() {\n  «local x=1\n  echo $x\n  show\n}\n",
         "«x=1\ntrap 'echo $x' EXIT\necho $x\n",
         "«PATH=/bin\necho $PATH\n",
+        "false\n«x=5\necho $? $x\n",
+        "«x=5 &\necho $x\n",
         "IFS=,\n«list=a,b\necho $list\n",
         "«n=2\necho $n>a\n",
         "«v=1\necho {$v..3}\n",
@@ -349,6 +355,7 @@ fn older_ways_of_writing_are_replaced() {
         "[ -e «host[s] ]\n",
         "[ \"$x\" -eq «0 ]\n",
         "[ «-n ]\n",
+        "[ «\"$@\" ]\n",
     ] {
         assert!(!is_offered(test, "Replace `[`"), "{test}");
     }
@@ -363,6 +370,10 @@ fn older_ways_of_writing_are_replaced() {
     assert!(!is_offered("#!/bin/ksh\nfunction «f { :; }\n", "Write as"));
     assert!(!is_offered(
         "f() {\n  «local x=$(echo \"$x\")\n}\n",
+        "Split"
+    ));
+    assert!(!is_offered(
+        "f() {\n  false\n  «local x=$(echo $?)\n}\n",
         "Split"
     ));
     assert!(!is_offered(
