@@ -57,6 +57,15 @@ impl Workspace {
         self.root.as_deref()
     }
 
+    /// A script with the workspace's own copy of its address.
+    pub fn entry(&self, uri: &Url) -> Option<(&Url, &Script)> {
+        self.scripts.get_key_value(uri)
+    }
+
+    pub fn scripts(&self) -> impl Iterator<Item = (&Url, &Script)> {
+        self.scripts.iter()
+    }
+
     pub fn get(&self, uri: &Url) -> Option<&Script> {
         self.scripts.get(uri)
     }
@@ -84,6 +93,23 @@ impl Workspace {
             .is_none_or(|script| script.origin == Origin::Found)
         {
             self.insert(uri, document, Origin::Found);
+        }
+    }
+
+    /// Reads a script again after something else changed its file. One open in the editor stays as
+    /// it is there.
+    pub fn refresh(&mut self, uri: &Url) {
+        let Some(origin) = self.get(uri).map(|script| script.origin) else {
+            return;
+        };
+        if origin == Origin::Editor {
+            return;
+        }
+        match read(uri) {
+            Some(document) => self.insert(uri.clone(), document, origin),
+            None => {
+                self.scripts.shift_remove(uri);
+            }
         }
     }
 
@@ -153,7 +179,7 @@ impl Workspace {
     }
 
     /// The scripts whose declarations `uri` sees, itself first.
-    fn visible_from(&self, uri: &Url) -> Vec<Url> {
+    pub fn visible_from(&self, uri: &Url) -> Vec<Url> {
         let mut uris: indexmap::IndexSet<Url> = [uri.clone()].into();
         uris.extend(self.reachable(uri));
         if self.share_symbols {
@@ -245,11 +271,51 @@ impl Workspace {
             .collect()
     }
 
-    /// Every place to edit to rename the target at `position`, by script.
+    /// Every place to edit to rename the target at `position`, by script. A name that nothing
+    /// declares is only that script's.
     pub fn uses(&self, uri: &Url, position: Position, target: &Target) -> Vec<(Url, Vec<Range>)> {
+        self.declared_uses(uri, position, target)
+            .or_else(|| {
+                let document = self.document(uri)?;
+                let spans = rename::uses(document, &target.name, target.kind, None, None);
+                let ranges = spans.into_iter().map(|span| document.range(span)).collect();
+                Some(vec![(uri.clone(), ranges)])
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every use of what the name at `position` means there: of its declaration, if it has one, or
+    /// else of the name in any script.
+    pub fn references(&self, uri: &Url, position: Position) -> Vec<Location> {
         let Some(document) = self.document(uri) else {
             return Vec::new();
         };
+        let point = document.point(position);
+        let declared = rename::target(document, point)
+            .and_then(|target| self.declared_uses(uri, position, &target));
+        match declared {
+            Some(uses) => uses
+                .into_iter()
+                .flat_map(|(uri, ranges)| {
+                    ranges
+                        .into_iter()
+                        .map(move |range| Location::new(uri.clone(), range))
+                })
+                .collect(),
+            None => word_at(document, point)
+                .map(|word| self.mentions(&word))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The uses of the declaration the target at `position` has; none if nothing declares it.
+    fn declared_uses(
+        &self,
+        uri: &Url,
+        position: Position,
+        target: &Target,
+    ) -> Option<Vec<(Url, Vec<Range>)>> {
+        let document = self.document(uri)?;
         let point = document.point(position);
         let in_script = |uri: &Url, start: Option<Point>, scope| {
             let document = self.document(uri)?;
@@ -266,14 +332,16 @@ impl Workspace {
         };
         if let Some((declaration, scope)) = rename::local_declaration(document, &search, point) {
             let start = document.name_span(declaration).start;
-            return in_script(uri, Some(start), Some(scope))
-                .into_iter()
-                .collect();
+            return Some(
+                in_script(uri, Some(start), Some(scope))
+                    .into_iter()
+                    .collect(),
+            );
         }
 
         // A sourced script runs before what follows it, so the declaration furthest up the chain
         // of sources is the original.
-        let declared = self.declaration_order(uri).into_iter().find_map(|script| {
+        let (declaring, start) = self.declaration_order(uri).into_iter().find_map(|script| {
             let document = self.document(&script)?;
             let search = Search {
                 from: (script == *uri).then_some(point),
@@ -281,18 +349,17 @@ impl Workspace {
             };
             let declaration = rename::global_declaration(document, &search)?;
             Some((script, document.name_span(declaration).start))
-        });
-        let Some((declaring, start)) = declared else {
-            return in_script(uri, None, None).into_iter().collect();
-        };
-        std::iter::once(in_script(&declaring, Some(start), None))
-            .chain(
-                self.linked_to(&declaring)
-                    .iter()
-                    .map(|uri| in_script(uri, None, None)),
-            )
-            .flatten()
-            .collect()
+        })?;
+        Some(
+            std::iter::once(in_script(&declaring, Some(start), None))
+                .chain(
+                    self.linked_to(&declaring)
+                        .iter()
+                        .map(|uri| in_script(uri, None, None)),
+                )
+                .flatten()
+                .collect(),
+        )
     }
 
     /// The scripts whose declarations `uri` sees, those sourced deepest first and itself last.

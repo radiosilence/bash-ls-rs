@@ -139,6 +139,21 @@ impl Document {
         }
     }
 
+    /// The byte a point is at.
+    pub fn offset(&self, point: Point) -> usize {
+        let line = self.lines.get(point.row).copied();
+        line.map_or(self.text.len(), |line| line + point.column)
+            .min(self.text.len())
+    }
+
+    pub fn point_at(&self, offset: usize) -> Point {
+        let row = self.lines.partition_point(|line| *line <= offset) - 1;
+        Point {
+            row,
+            column: offset - self.lines[row],
+        }
+    }
+
     /// The document after an editor's changes, which apply one after the other.
     pub fn edited(&self, changes: Vec<TextDocumentContentChangeEvent>) -> Self {
         let mut text = Text {

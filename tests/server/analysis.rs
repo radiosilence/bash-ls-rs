@@ -1,0 +1,515 @@
+//! What goes beyond bash-language-server: meaning, calls, refactoring and moved files.
+
+use std::process::Command;
+
+use crate::client::{self, Client, uri};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Project {
+    folder: TempDir,
+    client: Client,
+}
+
+impl Project {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let folder = TempDir::new().unwrap();
+        for (name, text) in files {
+            let path = folder.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let settings = json!({ "shellcheckPath": "", "backgroundAnalysisMaxFiles": 0 });
+        let client = Client::start(client::server(), Some(folder.path()), settings);
+        let mut project = Self { folder, client };
+        for (name, text) in files {
+            let uri = project.uri(name);
+            project.client.open(&uri, text);
+        }
+        project
+    }
+
+    fn uri(&self, name: &str) -> String {
+        uri(&self.folder.path().join(name))
+    }
+
+    fn ask(&mut self, method: &str, name: &str, more: Value) -> Value {
+        let mut params = json!({ "textDocument": { "uri": self.uri(name) } });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        self.client.request(method, params)
+    }
+
+    fn at(&mut self, method: &str, name: &str, line: usize, character: usize) -> Value {
+        let position = json!({ "line": line, "character": character });
+        let mut params = json!({ "position": position });
+        if method == "textDocument/references" {
+            params["context"] = json!({ "includeDeclaration": true });
+        }
+        self.ask(method, name, params)
+    }
+}
+
+fn place(range: &Value) -> String {
+    let at = |end: &str| format!("{}:{}", range[end]["line"], range[end]["character"]);
+    format!("{}-{}", at("start"), at("end"))
+}
+
+fn places(items: &Value) -> Vec<String> {
+    let items = items.as_array().unwrap().iter();
+    items.map(|item| place(&item["range"])).collect()
+}
+
+fn position(text: &str, offset: usize) -> Value {
+    let before = &text[..offset];
+    json!({
+        "line": before.matches('\n').count(),
+        "character": before.rsplit('\n').next().unwrap().encode_utf16().count(),
+    })
+}
+
+fn offset(text: &str, position: &Value) -> usize {
+    let line = position["line"].as_u64().unwrap() as usize;
+    let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+    let mut units = position["character"].as_u64().unwrap() as usize;
+    let mut at = start;
+    for character in text[start..].chars() {
+        if units == 0 {
+            break;
+        }
+        units -= character.len_utf16();
+        at += character.len_utf8();
+    }
+    at
+}
+
+fn apply(text: &str, edits: &Value) -> String {
+    let mut edits: Vec<_> = edits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edit| {
+            let end = |end: &str| offset(text, &edit["range"][end]);
+            (end("start"), end("end"), edit["newText"].as_str().unwrap())
+        })
+        .collect();
+    edits.sort();
+    let mut text = text.to_owned();
+    for (start, end, new) in edits.into_iter().rev() {
+        text.replace_range(start..end, new);
+    }
+    text
+}
+
+/// The actions offered where `«` and `»` are, and the script without those marks.
+fn offered(marked: &str) -> (String, Vec<Value>) {
+    let start = marked.find('«').unwrap();
+    let text = marked.replacen('«', "", 1);
+    let end = text.find('»').unwrap_or(start);
+    let text = text.replacen('»', "", 1);
+    let mut project = Project::new(&[("a.sh", &text)]);
+    let range = json!({ "start": position(&text, start), "end": position(&text, end) });
+    let actions = project.ask(
+        "textDocument/codeAction",
+        "a.sh",
+        json!({ "range": range, "context": { "diagnostics": [] } }),
+    );
+    (text, actions.as_array().unwrap().clone())
+}
+
+fn run(script: &str) -> (Option<i32>, String) {
+    let output = Command::new("bash")
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            script,
+            "script",
+            "one",
+            "two words",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.stderr.is_empty(), "{script}\n{output:?}");
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+/// The script after the action whose title starts with `title`, which must do what it did before.
+fn after(marked: &str, title: &str) -> String {
+    let (text, actions) = offered(marked);
+    let action = actions
+        .iter()
+        .find(|action| action["title"].as_str().unwrap().starts_with(title))
+        .unwrap_or_else(|| panic!("{title:?} is not offered in {marked}\n{actions:#?}"));
+    let changes = action["edit"]["changes"].as_object().unwrap();
+    assert_eq!(changes.len(), 1);
+    let changed = apply(&text, changes.values().next().unwrap());
+    assert_eq!(run(&text), run(&changed), "{text}\nbecame\n{changed}");
+    changed
+}
+
+fn is_offered(marked: &str, title: &str) -> bool {
+    let (_, actions) = offered(marked);
+    actions
+        .iter()
+        .any(|action| action["title"].as_str().unwrap().starts_with(title))
+}
+
+#[test]
+fn a_value_is_extracted_into_a_variable() {
+    let extract = |marked| after(marked, "Extract into variable");
+    assert_eq!(
+        extract("echo «\"a b\"» c\n"),
+        "value=\"a b\"\necho \"$value\" c\n"
+    );
+    assert_eq!(
+        extract("f() {\n  echo \"it is «$(echo 1  2)»x\"\n}\nf\n"),
+        "f() {\n  local value=\"$(echo 1  2)\"\n  echo \"it is ${value}x\"\n}\nf\n"
+    );
+    // What was split still is.
+    assert_eq!(
+        extract("x='a  b'\necho «$x»\n"),
+        "x='a  b'\nvalue=$x\necho $value\n"
+    );
+    assert_eq!(
+        extract("value=1; echo «two» $value\n"),
+        "value=1; value2=two; echo \"$value2\" $value\n"
+    );
+}
+
+#[test]
+fn a_value_that_depends_on_where_it_is_is_not_extracted() {
+    for marked in [
+        "x=1 && echo «\"$x\"»\n",
+        "while [ «\"$x\"» -lt 3 ]; do x=3; done\n",
+        "echo «*.sh»\n",
+        "echo «\"$@\"»\n",
+        "«echo» a\n",
+        "case a in «a») ;; esac\n",
+        "[[ a =~ «a» ]]\n",
+        "local «x»=1\n",
+        "cat <<E\n«$x»\nE\n",
+    ] {
+        assert!(!is_offered(marked, "Extract into variable"), "{marked}");
+    }
+}
+
+#[test]
+fn commands_are_extracted_into_a_function() {
+    let extract = |marked| after(marked, "Extract into function");
+    assert_eq!(
+        extract("#!/bin/bash\n# About.\nx=1\n«echo $x\necho b»\necho c\n"),
+        "#!/bin/bash\n# About.\nx=1\nextracted() {\n  echo $x\n  echo b\n}\n\nextracted\necho c\n"
+    );
+    // A function sees what its caller declared, and is given what its caller was.
+    assert_eq!(
+        extract(
+            "# Greets.\ngreet() {\n    local name=$1\n    if true; then\n        «echo \"$name\"\n        echo \"$2\"»\n    fi\n}\ngreet a b\n"
+        ),
+        "extracted() {\n    echo \"$name\"\n    echo \"$2\"\n}\n\n# Greets.\ngreet() {\n    local name=$1\n    if true; then\n        extracted \"$@\"\n    fi\n}\ngreet a b\n"
+    );
+    // As a script in a YAML file reaches the server.
+    assert_eq!(
+        extract("\n    echo a\n    «if true; then\n      echo b\n    fi»\n"),
+        "\n    echo a\n    extracted() {\n      if true; then\n        echo b\n      fi\n    }\n\n    extracted\n"
+    );
+    // Text over several lines keeps its layout.
+    let changed = extract("if true; then\n  «cat <<E\n  hi\nE»\nfi\n");
+    assert!(changed.contains("  hi\nE\n}"), "{changed}");
+}
+
+#[test]
+fn commands_that_need_their_place_are_not_extracted() {
+    for marked in [
+        "f() {\n  «return 1»\n}\n",
+        "f() {\n  «local x=1»\n  echo $x\n}\n",
+        "for i in 1; do\n  «break»\ndone\n",
+        "f() {\n  «shift»\n}\n",
+        "«echo a\nec»ho b\n",
+        "if «true»; then a; fi\n",
+        "false\n«echo $?»\n",
+    ] {
+        assert!(!is_offered(marked, "Extract into function"), "{marked}");
+    }
+    let looped = "«for i in 1 2; do\n  break\ndone»\n";
+    assert!(is_offered(looped, "Extract into function"));
+}
+
+#[test]
+fn a_variable_set_once_is_inlined() {
+    assert_eq!(
+        after(
+            "f() {\n  local dir=/tmp/a\n  echo \"«$dir/b\" ${dir}c\n}\nf\n",
+            "Inline"
+        ),
+        "f() {\n  echo \"/tmp/a/b\" /tmp/ac\n}\nf\n"
+    );
+    for marked in [
+        "«x=1\nx=2\necho $x\n",
+        "«x='a b'\necho $x\n",
+        "«x=$(date)\necho $x\n",
+        "echo $x\n«x=1\n",
+        "if a; then «x=1; fi\necho $x\n",
+        "«x=1\necho ${x:-2}\n",
+        "export «x=1\necho $x\n",
+        "«x=1\n",
+    ] {
+        assert!(!is_offered(marked, "Inline"), "{marked}");
+    }
+}
+
+#[test]
+fn an_if_is_inverted() {
+    assert_eq!(
+        after(
+            "if [ a = «b ]; then\n  echo yes\nelse\n  echo no\nfi\n",
+            "Invert"
+        ),
+        "if ! [ a = b ]; then\n  echo no\nelse\n  echo yes\nfi\n"
+    );
+    assert_eq!(
+        after("«if ! false; then echo yes; else echo no; fi\n", "Invert"),
+        "if false; then echo no; else echo yes; fi\n"
+    );
+    assert!(!is_offered(
+        "«if a; then b; elif c; then d; else e; fi\n",
+        "Invert"
+    ));
+    assert!(!is_offered("«if a && b; then c; else d; fi\n", "Invert"));
+}
+
+#[test]
+fn older_ways_of_writing_are_replaced() {
+    assert_eq!(
+        after("echo `«echo a`\n", "Replace backticks"),
+        "echo $(echo a)\n"
+    );
+    assert_eq!(
+        after("[ \"$1\" = «one ] && echo a\n", "Replace `[`"),
+        "[[ \"$1\" = one ]] && echo a\n"
+    );
+    assert!(!is_offered("[ a = «$x ]\n", "Replace `[`"));
+    assert!(!is_offered("[ a -a «b ]\n", "Replace `[`"));
+    assert!(!is_offered("#!/bin/sh\n[ a = «b ]\n", "Replace `[`"));
+    assert_eq!(
+        after("function «f {\n  echo a\n}\nf\n", "Write as"),
+        "f() {\n  echo a\n}\nf\n"
+    );
+    assert_eq!(
+        after("echo \"«$HOME/b\"\n", "Add braces"),
+        "echo \"${HOME}/b\"\n"
+    );
+    assert_eq!(
+        after(
+            "f() {\n  «local x=$(echo a)\n  echo \"$x\"\n}\nf\n",
+            "Split"
+        ),
+        "f() {\n  local x\n  x=$(echo a)\n  echo \"$x\"\n}\nf\n"
+    );
+    assert_eq!(
+        after("«export x=$(echo a)\necho \"$x\"\n", "Split"),
+        "x=$(echo a)\nexport x\necho \"$x\"\n"
+    );
+}
+
+const LIBRARY: &str = "# Greets someone.\ngreet() {\n  local name=$1 with=${2:-hello}\n  shift 2\n  say \"$with\" \"$name\" \"$@\"\n}\nsay() { echo \"$@\"; }\n";
+const MAIN: &str = "source ./lib/a.sh\nmain() {\n  greet you \"$x\" more\n}\nmain\ngreet \n";
+
+fn library() -> Project {
+    Project::new(&[("lib/a.sh", LIBRARY), ("main.sh", MAIN)])
+}
+
+#[test]
+fn a_call_shows_what_it_is_giving() {
+    let mut project = library();
+    let help = project.at("textDocument/signatureHelp", "main.sh", 5, 6);
+    let signature = &help["signatures"][0];
+    assert_eq!(signature["label"], "greet name [with] [@…]");
+    assert_eq!(signature["parameters"][1]["label"], json!([11, 17]));
+    assert_eq!(signature["documentation"]["value"], "Greets someone.");
+    assert_eq!(help["activeParameter"], 0);
+    let later = project.at("textDocument/signatureHelp", "main.sh", 2, 14);
+    assert_eq!(later["activeParameter"], 1);
+
+    let range =
+        json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 9, "character": 0 } });
+    let hints = project.ask(
+        "textDocument/inlayHint",
+        "main.sh",
+        json!({ "range": range }),
+    );
+    let labels: Vec<_> = hints
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hint| (hint["label"].clone(), hint["position"]["character"].clone()))
+        .collect();
+    assert_eq!(
+        labels,
+        [(json!("name:"), json!(8)), (json!("with:"), json!(12))]
+    );
+}
+
+#[test]
+fn calls_are_followed_both_ways() {
+    let mut project = library();
+    let items = project.at("textDocument/prepareCallHierarchy", "main.sh", 2, 3);
+    let greet = &items[0];
+    assert_eq!(greet["name"], "greet");
+    assert_eq!(greet["uri"], project.uri("lib/a.sh"));
+
+    let callers = project
+        .client
+        .request("callHierarchy/incomingCalls", json!({ "item": greet }));
+    let names: Vec<_> = callers
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["from"]["name"].clone())
+        .collect();
+    assert_eq!(names, ["main", "main.sh"]);
+
+    let called = project
+        .client
+        .request("callHierarchy/outgoingCalls", json!({ "item": greet }));
+    assert_eq!(called.as_array().unwrap().len(), 1);
+    assert_eq!(called[0]["to"]["name"], "say");
+}
+
+#[test]
+fn references_are_to_one_variable_and_not_to_its_name() {
+    let text = "x=1\nf() {\n  local x=2\n  echo $x\n}\necho $x\n";
+    let mut project = Project::new(&[("a.sh", text)]);
+    let outer = project.at("textDocument/references", "a.sh", 5, 6);
+    assert_eq!(places(&outer), ["0:0-0:1", "5:6-5:7"]);
+    let inner = project.at("textDocument/documentHighlight", "a.sh", 3, 8);
+    assert_eq!(places(&inner), ["2:8-2:9", "3:8-3:9"]);
+    assert_eq!(inner[0]["kind"], 3);
+    assert_eq!(inner[1]["kind"], 2);
+    let uses = project.ask(
+        "textDocument/references",
+        "a.sh",
+        json!({ "position": { "line": 5, "character": 6 }, "context": { "includeDeclaration": false } }),
+    );
+    assert_eq!(places(&uses), ["5:6-5:7"]);
+}
+
+#[test]
+fn commands_are_coloured_by_what_they_run() {
+    let text = "f() { :; }\nreadonly R=1\nf \"$1\" $R\nnot-a-command\nread -r é; echo \"é$é\"\n";
+    let mut project = Project::new(&[("a.sh", text)]);
+    let tokens = project.ask("textDocument/semanticTokens/full", "a.sh", json!({}));
+    let numbers: Vec<u64> = tokens["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|number| number.as_u64().unwrap())
+        .collect();
+    let (mut line, mut character) = (0, 0);
+    let mut found = Vec::new();
+    for token in numbers.chunks(5) {
+        line += token[0];
+        character = if token[0] == 0 { character } else { 0 } + token[1];
+        found.push((line, character, token[2], token[3], token[4]));
+    }
+    assert_eq!(
+        found[..7],
+        [
+            (0, 0, 1, 0, 1),
+            (0, 6, 1, 0, 4),
+            (1, 9, 1, 1, 3),
+            (2, 0, 1, 0, 0),
+            (2, 4, 1, 2, 0),
+            (2, 8, 1, 1, 0),
+            (4, 0, 4, 0, 4),
+        ],
+        "{found:?}"
+    );
+}
+
+#[test]
+fn moving_a_script_changes_what_sources_it() {
+    let files = [
+        (
+            "main.sh",
+            ". ./lib/a.sh\n. \"$(dirname \"$0\")/lib/a.sh\"\n. lib/b.sh\n",
+        ),
+        ("lib/a.sh", "source ../lib/b.sh\n"),
+        ("lib/b.sh", ""),
+    ];
+    let mut project = Project::new(&files);
+    let links = project.ask("textDocument/documentLink", "main.sh", json!({}));
+    assert_eq!(places(&links)[0], "0:2-0:12");
+    assert_eq!(links[0]["target"], project.uri("lib/a.sh"));
+
+    let files = json!([{ "oldUri": project.uri("lib/a.sh"), "newUri": project.uri("tools/c.sh") }]);
+    let edit = project
+        .client
+        .request("workspace/willRenameFiles", json!({ "files": files }));
+    let changes = |name: &str| edit["changes"][project.uri(name)].clone();
+    assert_eq!(
+        apply(
+            ". ./lib/a.sh\n. \"$(dirname \"$0\")/lib/a.sh\"\n. lib/b.sh\n",
+            &changes("main.sh")
+        ),
+        ". ./tools/c.sh\n. \"$(dirname \"$0\")/tools/c.sh\"\n. lib/b.sh\n"
+    );
+    assert!(changes("lib/a.sh").is_null(), "{edit}");
+
+    let files = json!([{ "oldUri": project.uri("lib"), "newUri": project.uri("a b") }]);
+    let edit = project
+        .client
+        .request("workspace/willRenameFiles", json!({ "files": files }));
+    let edits = &edit["changes"][project.uri("main.sh")];
+    assert_eq!(edits[2]["newText"], "\"a b/b.sh\"");
+}
+
+#[test]
+fn a_script_changed_elsewhere_is_read_again() {
+    let mut project = library();
+    let library = project.uri("lib/a.sh");
+    project.client.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": library } }),
+    );
+    std::fs::write(
+        project.folder.path().join("lib/a.sh"),
+        "\n\ngreet() { :; }\n",
+    )
+    .unwrap();
+    project.client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": library, "type": 2 }] }),
+    );
+    let found = project.at("textDocument/definition", "main.sh", 2, 3);
+    assert_eq!(places(&found), ["2:0-2:14"]);
+}
+
+#[test]
+fn formatting_a_selection_leaves_the_rest() {
+    let shfmt = Command::new("shfmt").arg("--version").output();
+    if shfmt.is_err() {
+        assert!(std::env::var_os("CI").is_none(), "CI has no shfmt");
+        return;
+    }
+    let text = "if a; then\nb\nfi\necho   c\necho   d\n";
+    let mut project = Project::new(&[("a.sh", text)]);
+    let range =
+        json!({ "start": { "line": 3, "character": 0 }, "end": { "line": 3, "character": 4 } });
+    let edits = project.ask(
+        "textDocument/rangeFormatting",
+        "a.sh",
+        json!({ "range": range, "options": { "tabSize": 2, "insertSpaces": true } }),
+    );
+    let changed = apply(text, &edits);
+    assert!(
+        changed == text || changed == "if a; then\nb\nfi\necho c\necho   d\n",
+        "{changed}"
+    );
+    assert_ne!(changed, text);
+}

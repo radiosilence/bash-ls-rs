@@ -1,0 +1,1 @@
+- **Semantic tokens, folding, selection by syntax, a nested outline and formatting of a selection.**

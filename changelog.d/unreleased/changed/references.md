@@ -1,0 +1,1 @@
+- **References and highlights are of one variable or function**, not of every use of its name.

@@ -365,3 +365,21 @@ pub fn mentions(document: &Document, word: &str) -> Vec<Span> {
     });
     spans
 }
+
+/// Whether a use of a name, as `uses` and `mentions` find them, gives it its value or its body.
+pub fn sets(document: &Document, span: Span) -> bool {
+    let Some(node) = document.node_at(span.start) else {
+        return false;
+    };
+    if input_at(document, node, span.start).is_some() {
+        return true;
+    }
+    node.parent().is_some_and(|parent| match parent.kind() {
+        "function_definition" | "variable_assignment" => {
+            parent.child_by_field_name("name") == Some(node)
+        }
+        "for_statement" => parent.child_by_field_name("variable") == Some(node),
+        "declaration_command" => true,
+        _ => false,
+    })
+}

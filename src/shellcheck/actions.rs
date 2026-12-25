@@ -60,8 +60,8 @@ pub fn actions(uri: &Url, document: &Document, findings: &[Finding]) -> Vec<Repo
                     ));
                 }
             }
-            let row = usize::from(document.text().starts_with("#!"));
-            if let Some(edit) = disable(document, code, &header, row, "") {
+            let (row, indent) = top_of(document);
+            if let Some(edit) = disable(document, code, &header, row, indent) {
                 actions.push(action(
                     format!("Disable ShellCheck rule SC{code} for the entire file"),
                     vec![edit],
@@ -74,6 +74,23 @@ pub fn actions(uri: &Url, document: &Document, findings: &[Finding]) -> Vec<Repo
             }
         })
         .collect()
+}
+
+/// The row a comment about the whole script goes on, and its indentation. A script inside another
+/// file can start on the line after its opening quote or `|`, and be indented as a whole.
+fn top_of(document: &Document) -> (usize, &str) {
+    let first = (0..=document.end().row).find(|row| {
+        document
+            .line(*row)
+            .is_some_and(|line| !line.trim().is_empty())
+    });
+    let line = first.and_then(|row| document.line(row)).unwrap_or_default();
+    let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+    let row = first.filter(|_| !indent.is_empty()).unwrap_or_default();
+    let is_shebang = document
+        .line(row)
+        .is_some_and(|line| line.trim_start().starts_with("#!"));
+    (row + usize::from(is_shebang), indent)
 }
 
 /// ShellCheck's own fix. Its replacements all refer to the script as it is, which is what the

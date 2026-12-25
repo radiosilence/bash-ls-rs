@@ -5,7 +5,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use lsp_types::{FormattingOptions, Range, TextEdit};
+use lsp_types::{FormattingOptions, Position, Range, TextEdit};
+use similar::{DiffTag, TextDiff};
 use tree_sitter::Point;
 
 use crate::config::{Dialect, Shfmt, Style};
@@ -165,10 +166,43 @@ pub fn edit(document: &Document, formatted: &str) -> Option<TextEdit> {
     ))
 }
 
+/// The edits to the lines of `range` alone. A change that reaches beyond it is left out whole.
+pub fn edits_within(text: &str, formatted: &str, range: Range) -> Vec<TextEdit> {
+    let last = if range.end.character == 0 && range.end.line > range.start.line {
+        range.end.line - 1
+    } else {
+        range.end.line
+    };
+    let lines: Vec<&str> = formatted.split_inclusive('\n').collect();
+    let line = |row: usize| Position::new(u32::try_from(row).unwrap_or(u32::MAX), 0);
+    TextDiff::from_lines(text, formatted)
+        .ops()
+        .iter()
+        .filter(|change| change.tag() != DiffTag::Equal)
+        .flat_map(|change| {
+            let (old, new) = (change.old_range(), change.new_range());
+            // Lines changed one for one can be taken one by one.
+            if old.len() == new.len() {
+                old.zip(new)
+                    .map(|(old, new)| (old..old + 1, new..new + 1))
+                    .collect()
+            } else {
+                vec![(old, new)]
+            }
+        })
+        .filter_map(|(old, new)| {
+            let edited = Range::new(line(old.start), line(old.end));
+            let is_within = edited.start.line >= range.start.line
+                && edited.end.line <= last + 1
+                && edited.start.line <= last;
+            is_within.then(|| TextEdit::new(edited, lines[new].concat()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lsp_types::Position;
 
     fn options(insert_spaces: bool) -> FormattingOptions {
         FormattingOptions {

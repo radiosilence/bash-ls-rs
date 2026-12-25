@@ -1,0 +1,1 @@
+- **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split a declaration from its assignment, and replace backticks, `[` or `function f`, each only where the script does the same after it.
