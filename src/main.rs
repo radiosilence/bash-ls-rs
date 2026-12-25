@@ -1,11 +1,14 @@
 //! bash-ls-rs, a language server for bash.
 
+mod assists;
 mod completion;
 mod config;
 mod declarations;
 mod discovery;
 mod document;
+mod functions;
 mod inputs;
+mod navigation;
 mod process;
 mod rename;
 mod server;
@@ -13,7 +16,9 @@ mod shebang;
 mod shellcheck;
 mod shfmt;
 mod sourcing;
+mod structure;
 mod syntax;
+mod tokens;
 mod words;
 mod workspace;
 

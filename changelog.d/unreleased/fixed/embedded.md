@@ -1,0 +1,1 @@
+- **Turning a ShellCheck rule off for a whole script works in YAML.** The comment went on the line of `run: |` and broke the file.

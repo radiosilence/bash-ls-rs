@@ -1,6 +1,6 @@
 # bash-ls-rs
 
-A language server for bash: completion, hover, navigation, renaming, [ShellCheck](https://www.shellcheck.net) diagnostics and fixes, and formatting with [shfmt](https://github.com/mvdan/sh). It is a port of [bash-language-server](https://github.com/bash-lsp/bash-language-server) to Rust, takes the same settings and gives the same answers.
+A language server for bash: completion, hover, navigation, renaming, [ShellCheck](https://www.shellcheck.net) diagnostics and fixes, and formatting with [shfmt](https://github.com/mvdan/sh). It is a port of [bash-language-server](https://github.com/bash-lsp/bash-language-server) to Rust, takes the same settings, and does more with what it knows about a script.
 
 ## Why
 
@@ -13,10 +13,61 @@ bash-language-server waits half a second after each edit before it runs ShellChe
 
 Medians on an M1 Pro.
 
+## What it does
+
+Everything bash-language-server does, and:
+
+- **Parameters.** It reads what a function takes from how the function uses `$1`, `$2` and `shift`. `local name=$1 greeting=${2:-hello}` makes `greet name [greeting]`, shown while you type a call and as hints on the calls there are.
+- **References to the thing, not its name.** A `local x` and a global `x` are two variables, in references and highlights as in renaming. Uses above a global's declaration count, since a function can run after it.
+- **Call hierarchy**, across the scripts that source each other.
+- **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split `local x=$(…)`, and replace backticks, `[` or `function f`. Bash makes much depend on where a word is expanded, so each is offered only where the script is known to do the same after it. Splitting `local` is the exception: it is there to stop hiding a failure.
+- **Moving files.** Renaming a script or its folder changes the `source` lines and `# shellcheck source=` directives that find it, and the path in each opens the file. A path that starts with a variable is changed only where the variable is the script's own folder.
+- **Semantic tokens** that tell functions, builtins and programs apart. A command that nothing runs has none.
+- **Folding, growing the selection by syntax, a nested outline, and formatting a selection.**
+
+It works on scripts inside other files too, through [kakehashi](https://github.com/atusy/kakehashi) or its [extension for Zed](https://github.com/radiosilence/zed-kakehashi).
+
+## Speed
+
+Medians on an M1 Pro against bash-language-server 5.8.1, both with ShellCheck 0.12.0. The requests are for a script of 3,000 lines with 300 functions.
+
+| | bash-language-server | bash-ls-rs |
+| --- | ---: | ---: |
+| Start | 176 ms | 4 ms |
+| Memory | 230 MB | 12 MB |
+| From an edit to ShellCheck's findings, 10 lines | 543 ms | 38 ms |
+| The same, 300 lines | 653 ms | 136 ms |
+| Completion | 17 ms | 1.7 ms |
+| Go to definition | 17 ms | 1.7 ms |
+| References | 18 ms | 1.9 ms |
+| Outline | 20 ms | 4.3 ms |
+| Rename | 4.8 ms | 1.3 ms |
+
+Most of the time to findings is ShellCheck's own. bash-language-server also waits 500 ms after each edit; this server starts at once and stops the run an edit makes useless. `python3 tests/bench.py` measures it again.
+
+## Capabilities
+
+As each server lists them when it starts.
+
+| | bash-language-server | bash-ls-rs |
+| --- | :-: | :-: |
+| Completion, hover, definition, references, highlights | ✓ | ✓ |
+| Rename, formatting, outline, workspace symbols | ✓ | ✓ |
+| ShellCheck's findings and fixes | ✓ | ✓ |
+| Changes sent in part rather than as the whole file | | ✓ |
+| Signature help, inlay hints | | ✓ |
+| Call hierarchy, document links | | ✓ |
+| Refactoring | | ✓ |
+| Updating `source` when a file moves | | ✓ |
+| Semantic tokens, folding, selection ranges | | ✓ |
+| Formatting a selection | | ✓ |
+
 ## Installing
 
 ```sh
-cargo install --locked --git https://github.com/radiosilence/bash-ls-rs
+brew install radiosilence/tap/bash-ls-rs
+# or
+cargo install --locked bash-ls-rs
 ```
 
 Diagnostics need `shellcheck` on the `PATH` and formatting needs `shfmt`; the rest works without them. An editor starts the server with `bash-ls-rs start`, as it would `bash-language-server start`.
@@ -53,6 +104,9 @@ With [bash-completion](https://github.com/scop/bash-completion) installed, a com
 
 ## Where it differs from bash-language-server
 
+- References and highlights are those of the one variable or function at the cursor. bash-language-server gives every use of the name.
+- `source "$(dirname "$0")/lib.sh"` is followed, as `source "$folder/lib.sh"` is by both.
+- A sourced file that does not end in `.sh`, `.bash`, `.inc`, `.command` or `.bats` is read again when one that does changes, or when it is opened.
 - There is no `explainshellEndpoint`: hover shows man pages and `help`, and never sends a command to a website.
 - A `bashIde` setting changes only itself. In bash-language-server, sending any of them puts the rest back to their defaults, whatever the environment says.
 - Formatting edits the lines that change instead of replacing the file, which keeps the cursor and folds where they are.

@@ -1,0 +1,1 @@
+- **Moving a script changes what sources it.** So does moving its folder. Scripts changed outside the editor are read again.

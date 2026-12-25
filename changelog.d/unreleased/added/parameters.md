@@ -1,0 +1,1 @@
+- **Function parameters.** What a function takes is read from how it uses `$1`, `$2` and `shift`, and shown while typing a call and as hints on calls.

@@ -223,7 +223,10 @@ fn relative(from: &Url, to: &Url) -> String {
     let (Ok(from), Ok(to)) = (from.to_file_path(), to.to_file_path()) else {
         return to.to_string();
     };
-    let folder = from.parent().unwrap_or(Path::new("/"));
+    relative_path(from.parent().unwrap_or(Path::new("/")), &to)
+}
+
+pub fn relative_path(folder: &Path, to: &Path) -> String {
     let shared = folder
         .components()
         .zip(to.components())

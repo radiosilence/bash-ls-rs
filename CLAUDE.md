@@ -40,6 +40,8 @@ One loop in `src/server.rs` owns every script, parses it and answers from it. Wh
 
 - `document.rs`, `syntax.rs`: a script's text, tree and positions. Everything inside uses tree-sitter's points, whose columns are bytes; UTF-16 stays at the edges of `Document`.
 - `declarations.rs`, `inputs.rs`, `rename.rs`: what a script declares, what `read` and `mapfile` set, and what a rename reaches.
+- `functions.rs`, `navigation.rs`: what a function takes, which function a call runs, and what follows: signatures, hints and the call hierarchy.
+- `assists.rs`: refactoring. `structure.rs`, `tokens.rs`: folds, selections, the outline as a tree, and colours.
 - `workspace.rs`, `sourcing.rs`, `discovery.rs`: every known script, what sources what, and the search for unopened ones.
 - `shellcheck/`, `shfmt.rs`, `words.rs`, `process.rs`: the programs it runs.
 - `completion.rs`, `config.rs`, `shebang.rs`: completion, settings and which shell a script is for.
@@ -48,8 +50,10 @@ One loop in `src/server.rs` owns every script, parses it and answers from it. Wh
 
 - **An edit is linted at once.** Nothing waits for a pause in typing: the run an edit replaces is killed, its children included, and its result is never published.
 - **A script is parsed afresh after each edit.** That takes about 11 ms for 2,000 lines, and cannot drift from the text as reusing the old tree can.
-- **The answers are bash-language-server's** unless `DIFFERENCES` in `tests/server/reference.rs` gives the reason. An entry that no longer differs fails too.
+- **What bash-language-server answers is answered alike**, but for references and highlights, unless `DIFFERENCES` in `tests/server/reference.rs` gives the reason. An entry that no longer differs fails too.
 - **Settings keep bash-language-server's names and variables**, so an editor set up for it needs no change.
 - **A program that is missing or fails costs only its own feature.**
+- **A refactoring that might change what a script does is not offered.** `tests/server/analysis.rs` runs each script before and after. The exception is splitting `local x=$(…)`, whose purpose is that a failure is no longer hidden.
+- **A script can be part of another file.** kakehashi then gives it an empty first line and its indentation there, so an edit goes on a line the script has, indented like it.
 - **ShellCheck's rules are never copied here.** It is GPL and this is MIT; it stays a program that is run.
 - **The release archive names are a contract with whatever downloads them**: `bash-ls-rs-<target>.tar.gz`, or `.zip` on Windows.

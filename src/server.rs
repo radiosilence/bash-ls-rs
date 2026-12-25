@@ -22,11 +22,14 @@ use crate::completion::{self, Data, Source};
 use crate::config::{Config, Layers, LogLevel, SECTION};
 use crate::declarations::{self, Kind, Symbol};
 use crate::discovery::Pattern;
-use crate::document::Document;
+use crate::document::{Document, Span};
 use crate::shellcheck::{self, Finding, Linted, Linter, Reported, Settings};
 use crate::words::{self, Manual, Programs};
 use crate::workspace::{self, Origin, Workspace};
-use crate::{inputs, rename, shebang, shfmt};
+use crate::{
+    assists, functions::Functions, inputs, navigation, rename, shebang, shfmt, sourcing, structure,
+    tokens,
+};
 
 enum Event {
     Linted(Linted),
@@ -45,6 +48,9 @@ enum Event {
 
 /// Sets how much is logged, once the configuration says.
 pub type SetLevel = Box<dyn Fn(LogLevel)>;
+
+/// The endings of the files the editor is asked to watch.
+const WATCHED: [&str; 5] = ["sh", "bash", "inc", "command", "bats"];
 
 pub fn run(connection: Connection, set_level: SetLevel) -> Result<()> {
     let (id, params) = connection.initialize_start()?;
@@ -81,7 +87,12 @@ fn capabilities() -> ServerCapabilities {
         workspace_symbol_provider: Some(OneOf::Left(true)),
         code_action_provider: Some(
             CodeActionOptions {
-                code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+                code_action_kinds: Some(vec![
+                    CodeActionKind::QUICKFIX,
+                    CodeActionKind::REFACTOR_EXTRACT,
+                    CodeActionKind::REFACTOR_INLINE,
+                    CodeActionKind::REFACTOR_REWRITE,
+                ]),
                 ..Default::default()
             }
             .into(),
@@ -91,6 +102,43 @@ fn capabilities() -> ServerCapabilities {
             work_done_progress_options: WorkDoneProgressOptions::default(),
         })),
         document_formatting_provider: Some(OneOf::Left(true)),
+        document_range_formatting_provider: Some(OneOf::Left(true)),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec![" ".into()]),
+            ..SignatureHelpOptions::default()
+        }),
+        inlay_hint_provider: Some(OneOf::Left(true)),
+        folding_range_provider: Some(true.into()),
+        selection_range_provider: Some(true.into()),
+        call_hierarchy_provider: Some(true.into()),
+        document_link_provider: Some(DocumentLinkOptions {
+            resolve_provider: None,
+            work_done_progress_options: WorkDoneProgressOptions::default(),
+        }),
+        semantic_tokens_provider: Some(
+            SemanticTokensOptions {
+                legend: tokens::legend(),
+                range: Some(true),
+                full: Some(SemanticTokensFullOptions::Bool(true)),
+                ..SemanticTokensOptions::default()
+            }
+            .into(),
+        ),
+        workspace: Some(WorkspaceServerCapabilities {
+            workspace_folders: None,
+            file_operations: Some(WorkspaceFileOperationsServerCapabilities {
+                will_rename: Some(FileOperationRegistrationOptions {
+                    filters: vec![FileOperationFilter {
+                        scheme: Some("file".into()),
+                        pattern: FileOperationPattern {
+                            glob: "**/*".into(),
+                            ..FileOperationPattern::default()
+                        },
+                    }],
+                }),
+                ..WorkspaceFileOperationsServerCapabilities::default()
+            }),
+        }),
         ..ServerCapabilities::default()
     }
 }
@@ -102,7 +150,9 @@ struct Server {
     /// What the client can do.
     pulls_configuration: bool,
     registers_configuration: bool,
+    registers_watchers: bool,
     snippets: bool,
+    nests_symbols: bool,
 
     layers: Layers,
     config: Config,
@@ -152,6 +202,18 @@ impl Server {
             registers_configuration: configuration
                 .and_then(|able| able.did_change_configuration?.dynamic_registration)
                 .unwrap_or_default(),
+            registers_watchers: configuration
+                .and_then(|able| able.did_change_watched_files?.dynamic_registration)
+                .unwrap_or_default(),
+            nests_symbols: abilities
+                .text_document
+                .as_ref()
+                .and_then(|able| {
+                    able.document_symbol
+                        .as_ref()?
+                        .hierarchical_document_symbol_support
+                })
+                .unwrap_or_default(),
             snippets: abilities
                 .text_document
                 .as_ref()
@@ -196,6 +258,19 @@ impl Server {
                 id: "configuration".into(),
                 method: "workspace/didChangeConfiguration".into(),
                 register_options: Some(json!({ "section": SECTION })),
+            };
+            self.request(
+                "client/registerCapability",
+                json!({ "registrations": [registration] }),
+            );
+        }
+        if self.registers_watchers {
+            let registration = Registration {
+                id: "scripts".into(),
+                method: "workspace/didChangeWatchedFiles".into(),
+                register_options: Some(json!({
+                    "watchers": [{ "globPattern": format!("**/*.{{{}}}", WATCHED.join(",")) }],
+                })),
             };
             self.request(
                 "client/registerCapability",
@@ -348,6 +423,56 @@ impl Server {
                 }
                 self.workspace.close(&uri);
                 self.publish(uri, Vec::new(), None);
+            }
+            "workspace/didChangeWatchedFiles" => {
+                let DidChangeWatchedFilesParams { changes } = serde_json::from_value(params)?;
+                let (mut appeared, mut moved) = (false, false);
+                let mut stale: HashSet<Url> = HashSet::new();
+                // A sourced file can have any name, and the editor watches only some.
+                let unwatched: Vec<Url> = (self.workspace.scripts())
+                    .filter(|(uri, _)| {
+                        !WATCHED
+                            .iter()
+                            .any(|end| uri.path().ends_with(&format!(".{end}")))
+                    })
+                    .map(|(uri, _)| uri.clone())
+                    .collect();
+                for uri in unwatched {
+                    self.workspace.refresh(&uri);
+                    stale.insert(uri);
+                }
+                // One that was missing for a while may be back.
+                for uri in self.open.keys() {
+                    self.workspace.load_sources(uri);
+                }
+                for change in changes {
+                    stale.insert(change.uri.clone());
+                    moved |= change.typ != FileChangeType::CHANGED;
+                    if self.workspace.get(&change.uri).is_some() {
+                        self.workspace.refresh(&change.uri);
+                    } else {
+                        appeared |= change.typ == FileChangeType::CREATED;
+                    }
+                }
+                if moved {
+                    stale.extend(self.workspace.resolve());
+                }
+                // ShellCheck reads what a script sources too.
+                let open: Vec<Url> = (self.open.keys())
+                    .filter(|uri| {
+                        (self.workspace.visible_from(uri).iter()).any(|uri| stale.contains(uri))
+                    })
+                    .cloned()
+                    .collect();
+                if self.configured {
+                    for uri in &open {
+                        self.check(uri);
+                    }
+                }
+                // Which files count as scripts is for the search to say.
+                if appeared && self.configured {
+                    self.search();
+                }
             }
             "workspace/didChangeConfiguration" => match params
                 .get("settings")
@@ -550,16 +675,28 @@ impl Server {
                 let document = self.workspace.document(&at.text_document.uri);
                 let highlights = document.and_then(|document| {
                     let word = workspace::word_at(document, document.point(at.position))?;
+                    let point = document.point(at.position);
+                    let uri = &at.text_document.uri;
+                    let spans = if rename::target(document, point).is_some() {
+                        let uses = self.workspace.references(uri, at.position).into_iter();
+                        uses.filter(|used| used.uri == *uri)
+                            .map(|used| Span {
+                                start: document.point(used.range.start),
+                                end: document.point(used.range.end),
+                            })
+                            .collect()
+                    } else {
+                        rename::mentions(document, &word)
+                    };
                     let highlight = |span| DocumentHighlight {
                         range: document.range(span),
-                        kind: None,
+                        kind: Some(if rename::sets(document, span) {
+                            DocumentHighlightKind::WRITE
+                        } else {
+                            DocumentHighlightKind::READ
+                        }),
                     };
-                    Some(
-                        rename::mentions(document, &word)
-                            .into_iter()
-                            .map(highlight)
-                            .collect::<Vec<_>>(),
-                    )
+                    Some(spans.into_iter().map(highlight).collect::<Vec<_>>())
                 });
                 reply.send(highlights.unwrap_or_default());
             }
@@ -570,26 +707,31 @@ impl Server {
                     ..
                 } = read(request)?;
                 let uri = at.text_document.uri;
-                let word = self
-                    .workspace
-                    .document(&uri)
-                    .and_then(|document| workspace::word_at(document, document.point(at.position)));
-                let mut mentions = word
-                    .map(|word| self.workspace.mentions(&word))
-                    .unwrap_or_default();
-                mentions.retain(|mention| {
-                    let Range { start, end } = mention.range;
+                let mut uses = self.workspace.references(&uri, at.position);
+                uses.retain(|used| {
                     context.include_declaration
-                        || mention.uri != uri
-                        || !(start <= at.position && at.position <= end)
+                        || self.workspace.document(&used.uri).is_none_or(|document| {
+                            !rename::sets(
+                                document,
+                                Span {
+                                    start: document.point(used.range.start),
+                                    end: document.point(used.range.end),
+                                },
+                            )
+                        })
                 });
-                reply.send(mentions);
+                reply.send(uses);
             }
             "textDocument/documentSymbol" => {
                 let DocumentSymbolParams {
                     text_document: TextDocumentIdentifier { uri },
                     ..
                 } = read(request)?;
+                if self.nests_symbols {
+                    let tree = self.workspace.document(&uri).map(structure::tree);
+                    reply.send(tree.unwrap_or_default());
+                    return Ok(());
+                }
                 let outline = self
                     .workspace
                     .document(&uri)
@@ -615,6 +757,7 @@ impl Server {
                 let CodeActionParams {
                     text_document,
                     context,
+                    range,
                     ..
                 } = read(request)?;
                 let reported = self
@@ -626,9 +769,32 @@ impl Server {
                     let id = diagnostic.data.as_ref()?.get("id")?.as_str()?;
                     reported.iter().find(|reported| reported.id == id)
                 });
-                reply.send(shellcheck::unique(
-                    asked.flat_map(|reported| &reported.actions),
-                ));
+                let mut actions: Vec<CodeActionOrCommand> =
+                    shellcheck::unique(asked.flat_map(|reported| &reported.actions))
+                        .into_iter()
+                        .collect();
+                let uri = &text_document.uri;
+                if let Some(document) = self.workspace.document(uri) {
+                    let shell = shebang::shell(uri, document.text()).name;
+                    // The others differ too much in what a word turns into and what is local.
+                    if matches!(shell.as_str(), "bash" | "sh" | "dash" | "ash" | "busybox") {
+                        let is_bash = shell == "bash";
+                        actions.extend(assists::assists(&self.workspace, uri, range, is_bash));
+                    }
+                }
+                if let Some(only) = &context.only {
+                    actions.retain(|action| match action {
+                        CodeActionOrCommand::CodeAction(CodeAction {
+                            kind: Some(kind), ..
+                        }) => only.iter().any(|wanted| {
+                            kind == wanted
+                                || wanted.as_str().is_empty()
+                                || kind.as_str().starts_with(&format!("{}.", wanted.as_str()))
+                        }),
+                        _ => true,
+                    });
+                }
+                reply.send(actions);
             }
             "textDocument/prepareRename" => {
                 let at: TextDocumentPositionParams = read(request)?;
@@ -652,7 +818,107 @@ impl Server {
                     options,
                     ..
                 } = read(request)?;
-                self.format(uri, options, reply);
+                self.format(uri, options, None, reply);
+            }
+            "textDocument/rangeFormatting" => {
+                let DocumentRangeFormattingParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    options,
+                    range,
+                    ..
+                } = read(request)?;
+                self.format(uri, options, Some(range), reply);
+            }
+            "textDocument/signatureHelp" => {
+                let SignatureHelpParams {
+                    text_document_position_params: at,
+                    ..
+                } = read(request)?;
+                reply.send(navigation::signature_help(
+                    &self.workspace,
+                    &at.text_document.uri,
+                    at.position,
+                ));
+            }
+            "textDocument/inlayHint" => {
+                let InlayHintParams {
+                    text_document,
+                    range,
+                    ..
+                } = read(request)?;
+                reply.send(navigation::hints(
+                    &self.workspace,
+                    &text_document.uri,
+                    range,
+                ));
+            }
+            "textDocument/foldingRange" => {
+                let FoldingRangeParams { text_document, .. } = read(request)?;
+                let document = self.workspace.document(&text_document.uri);
+                reply.send(document.map(structure::folds));
+            }
+            "textDocument/selectionRange" => {
+                let SelectionRangeParams {
+                    text_document,
+                    positions,
+                    ..
+                } = read(request)?;
+                let document = self.workspace.document(&text_document.uri);
+                reply.send(document.map(|document| {
+                    let select = |position| structure::selection(document, position);
+                    positions.into_iter().map(select).collect::<Vec<_>>()
+                }));
+            }
+            "textDocument/semanticTokens/full" => {
+                let SemanticTokensParams { text_document, .. } = read(request)?;
+                reply.send(self.tokens(&text_document.uri, None));
+            }
+            "textDocument/semanticTokens/range" => {
+                let SemanticTokensRangeParams {
+                    text_document,
+                    range,
+                    ..
+                } = read(request)?;
+                reply.send(self.tokens(&text_document.uri, Some(range)));
+            }
+            "textDocument/documentLink" => {
+                let DocumentLinkParams { text_document, .. } = read(request)?;
+                let script = self.workspace.get(&text_document.uri);
+                reply.send(script.map(|script| {
+                    let link = |source: &sourcing::Source| {
+                        let argument = sourcing::argument(&script.document, source)?;
+                        Some(DocumentLink {
+                            range: script.document.range(Span::of(argument)),
+                            target: Some(source.target.as_ref().ok()?.clone()),
+                            tooltip: None,
+                            data: None,
+                        })
+                    };
+                    script.sources.iter().filter_map(link).collect::<Vec<_>>()
+                }));
+            }
+            "textDocument/prepareCallHierarchy" => {
+                let CallHierarchyPrepareParams {
+                    text_document_position_params: at,
+                    ..
+                } = read(request)?;
+                reply.send(navigation::calls_of(
+                    &self.workspace,
+                    &at.text_document.uri,
+                    at.position,
+                ));
+            }
+            "callHierarchy/incomingCalls" => {
+                let CallHierarchyIncomingCallsParams { item, .. } = read(request)?;
+                reply.send(navigation::incoming(&self.workspace, &item));
+            }
+            "callHierarchy/outgoingCalls" => {
+                let CallHierarchyOutgoingCallsParams { item, .. } = read(request)?;
+                reply.send(navigation::outgoing(&self.workspace, &item));
+            }
+            "workspace/willRenameFiles" => {
+                let RenameFilesParams { files } = read(request)?;
+                reply.send(self.move_files(&files));
             }
             method => reply.fail(
                 ErrorCode::MethodNotFound,
@@ -799,7 +1065,81 @@ impl Server {
         )))
     }
 
-    fn format(&self, uri: Url, options: FormattingOptions, reply: Reply) {
+    fn tokens(&self, uri: &Url, range: Option<Range>) -> Option<SemanticTokens> {
+        let (uri, script) = self.workspace.entry(uri)?;
+        let document = &script.document;
+        let within = range.map(|range| Span {
+            start: document.point(range.start),
+            end: document.point(range.end),
+        });
+        let functions = Functions::of(&self.workspace, uri);
+        Some(SemanticTokens {
+            result_id: None,
+            data: tokens::tokens(document, &functions, &self.programs, within),
+        })
+    }
+
+    /// The edits that keep every source command finding its script once `files` have moved.
+    fn move_files(&self, files: &[FileRename]) -> Option<WorkspaceEdit> {
+        let moves: Vec<(PathBuf, PathBuf)> = files
+            .iter()
+            .filter_map(|file| {
+                let path = |uri: &str| Url::parse(uri).ok()?.to_file_path().ok();
+                Some((path(&file.old_uri)?, path(&file.new_uri)?))
+            })
+            .collect();
+        let after = |path: &Path| {
+            moves
+                .iter()
+                .find_map(|(old, new)| {
+                    let inside = path.strip_prefix(old).ok()?;
+                    Some(if inside.as_os_str().is_empty() {
+                        new.clone()
+                    } else {
+                        new.join(inside)
+                    })
+                })
+                .unwrap_or_else(|| path.to_owned())
+        };
+        let mut edits = HashMap::new();
+        for (uri, script) in self.workspace.scripts() {
+            let Ok(path) = uri.to_file_path() else {
+                continue;
+            };
+            let new_path = after(&path);
+            let (Some(folder), Some(new_folder)) = (path.parent(), new_path.parent()) else {
+                continue;
+            };
+            let moving = sourcing::Move {
+                from: folder,
+                to: new_folder,
+                is_sourced: self.workspace.scripts().any(|(other, script)| {
+                    other != uri
+                        && (script.sources.iter()).any(|source| source.target.as_ref() == Ok(uri))
+                }),
+            };
+            let changed: Vec<TextEdit> = script
+                .sources
+                .iter()
+                .filter_map(|source| {
+                    let target = source.target.as_ref().ok()?.to_file_path().ok()?;
+                    let new_target = after(&target);
+                    (new_target != target || new_folder != folder).then_some((source, new_target))
+                })
+                .flat_map(|(source, target)| {
+                    let root = self.workspace.root();
+                    sourcing::moved(&script.document, source, &moving, root, &target)
+                })
+                .map(|(span, text)| TextEdit::new(script.document.range(span), text))
+                .collect();
+            if !changed.is_empty() {
+                edits.insert(uri.clone(), changed);
+            }
+        }
+        (!edits.is_empty()).then(|| WorkspaceEdit::new(edits))
+    }
+
+    fn format(&self, uri: Url, options: FormattingOptions, range: Option<Range>, reply: Reply) {
         let shfmt = self.config.shfmt.clone();
         let Some(document) = self
             .workspace
@@ -813,8 +1153,9 @@ impl Server {
             let file = uri.to_file_path().ok();
             match shfmt::format(text.clone(), file.as_deref(), &options, &shfmt) {
                 Ok(formatted) => {
-                    let edit = |formatted: String| {
-                        Vec::from_iter(shfmt::edit(&Document::new(text), &formatted))
+                    let edit = |formatted: String| match range {
+                        Some(range) => shfmt::edits_within(&text, &formatted, range),
+                        None => Vec::from_iter(shfmt::edit(&Document::new(text), &formatted)),
                     };
                     reply.send(formatted.map(edit));
                 }

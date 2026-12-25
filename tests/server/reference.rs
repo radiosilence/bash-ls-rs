@@ -4,6 +4,9 @@
 //! `tests/reference/` holds its answers. To record them again, build bash-language-server and run
 //! `mise run reference:record <path to its server/out/cli.js>`.
 //!
+//! References and highlights are not compared: bash-language-server finds every use of a name, and
+//! this server those of the one variable or function it is. `analysis.rs` covers them.
+//!
 //! Where this server means to differ, `DIFFERENCES` says where and why. An entry that no longer
 //! differs fails too, so the list cannot go stale.
 
@@ -18,11 +21,9 @@ use serde_json::{Map, Value, json};
 /// and the reason.
 const DIFFERENCES: &[(&str, &str, &str, &str)] = &[];
 
-const METHODS: [&str; 7] = [
+const METHODS: [&str; 5] = [
     "textDocument/hover",
     "textDocument/definition",
-    "textDocument/documentHighlight",
-    "textDocument/references",
     "textDocument/prepareRename",
     "textDocument/rename",
     "textDocument/completion",
@@ -122,12 +123,8 @@ fn ask(client: &mut Client, script: &Path, text: &str) -> Answers {
                 "textDocument": document,
                 "position": { "line": line, "character": character },
             });
-            match method {
-                "textDocument/references" => {
-                    params["context"] = json!({ "includeDeclaration": true })
-                }
-                "textDocument/rename" => params["newName"] = "renamed".into(),
-                _ => {}
+            if method == "textDocument/rename" {
+                params["newName"] = "renamed".into();
             }
             let answer = client.request(method, params);
             renames |= method == "textDocument/prepareRename" && !answer.is_null();
@@ -224,7 +221,13 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
     }
     let reference: BTreeMap<String, Answers> =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let (reference, answers) = (by_place(&reference), by_place(answers));
+    let (mut reference, answers) = (by_place(&reference), by_place(answers));
+    reference.retain(|(_, method, _), _| {
+        !matches!(
+            *method,
+            "textDocument/references" | "textDocument/documentHighlight"
+        )
+    });
     let mut expected: BTreeSet<_> = DIFFERENCES
         .iter()
         .filter(|(script, ..)| reference.keys().any(|(name, ..)| name == script))
@@ -415,7 +418,7 @@ fn findings_and_fixes_are_alike() {
                         json!({
                             "textDocument": { "uri": uri(path) },
                             "range": diagnostic["range"],
-                            "context": { "diagnostics": [diagnostic] },
+                            "context": { "diagnostics": [diagnostic], "only": ["quickfix"] },
                         }),
                     );
                     let mut add = |what: &str, answer: Value| {
@@ -431,10 +434,18 @@ fn findings_and_fixes_are_alike() {
                         ));
                     };
                     for action in actions.as_array().unwrap() {
-                        add(
-                            action["title"].as_str().unwrap(),
-                            normal(action["edit"].clone()),
-                        );
+                        let title = action["title"].as_str().unwrap();
+                        let mut edit = action["edit"].to_string();
+                        // Above the first command rather than above the empty line before it,
+                        // where the script may be in a YAML file.
+                        if title.ends_with("for the entire file")
+                            && text.starts_with("\n ")
+                            && let Some((before, rest)) = edit.split_once("\"newText\":\"")
+                        {
+                            edit = format!("{before}\"newText\":\"{}", rest.trim_start())
+                                .replace("\"line\":1", "\"line\":0");
+                        }
+                        add(title, normal(serde_json::from_str(&edit).unwrap()));
                     }
                     add("finding", normal(diagnostic.clone()));
                 }
