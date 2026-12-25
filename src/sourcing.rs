@@ -219,13 +219,36 @@ fn written(document: &Document, source: &Source, is_sourced: bool) -> Option<Wri
 /// `$(cd "$(dirname "$0")" && pwd)`. Anything else may be some other folder.
 fn is_folder_of_script(text: &str, is_sourced: bool) -> bool {
     let mut text = text.replace(['"', '\''], "");
-    for noise in [" --", "CDPATH= ", " -P", ">/dev/null", "2>&1", "1>", "&>"] {
+    for noise in [
+        "2>&1",
+        "1> /dev/null",
+        "1>/dev/null",
+        "&> /dev/null",
+        "&>/dev/null",
+        "> /dev/null",
+        ">/dev/null",
+        " --",
+        "CDPATH= ",
+        " -P",
+    ] {
         text = text.replace(noise, "");
     }
-    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut scripts = vec!["${BASH_SOURCE[0]}", "${BASH_SOURCE}", "$BASH_SOURCE"];
+    let mut text = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("$( ", "$(")
+        .replace(" )", ")");
+    // Where a script is sourced, `BASH_SOURCE` is set, so what stands in for it does not count.
+    let mut scripts = vec![
+        "${BASH_SOURCE[0]:-$0}",
+        "${BASH_SOURCE:-$0}",
+        "${BASH_SOURCE[0]}",
+        "${BASH_SOURCE}",
+        "$BASH_SOURCE",
+    ];
     if !is_sourced {
-        scripts.extend(["${BASH_SOURCE[0]:-$0}", "${BASH_SOURCE:-$0}", "${0}", "$0"]);
+        scripts.extend(["${0}", "$0"]);
     }
     for script in scripts {
         text = text.replace(script, "FILE");
@@ -236,8 +259,10 @@ fn is_folder_of_script(text: &str, is_sourced: bool) -> bool {
         ("$(readlink -f FILE)", "FILE"),
         ("$(realpath FILE)", "FILE"),
         ("$(dirname FILE)", "FOLDER"),
+        ("`dirname FILE`", "FOLDER"),
         ("$(cd FOLDER && pwd)", "FOLDER"),
         ("$(cd FOLDER; pwd)", "FOLDER"),
+        ("$(cd FOLDER || exit; pwd)", "FOLDER"),
     ] {
         text = text.replace(from, to);
     }
@@ -443,6 +468,9 @@ mod tests {
             r#"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"#,
             r#"$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd -P)"#,
             r#"$(dirname "$(readlink -f "$0")")"#,
+            r#"$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"#,
+            r#"$(cd "$(dirname "$0")" || exit; pwd)"#,
+            "$(cd `dirname $0` && pwd)",
         ] {
             assert!(is_folder_of_script(own, false), "{own}");
         }
@@ -456,5 +484,9 @@ mod tests {
         }
         assert!(!is_folder_of_script("${0%/*}", true));
         assert!(is_folder_of_script("${BASH_SOURCE[0]%/*}", true));
+        assert!(is_folder_of_script(
+            "$(dirname ${BASH_SOURCE[0]:-$0})",
+            true
+        ));
     }
 }

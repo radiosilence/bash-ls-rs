@@ -545,7 +545,10 @@ fn extract_function(
             true
         });
     }
-    if !safe {
+    // `set -e` lets `a && b` fail, but not a function that ends with it.
+    let may_fail =
+        !syntax::descendants(*last, &["list", "negated_command"], last.start_position()).is_empty();
+    if !safe || (may_fail && may_stop(workspace, uri, document)) {
         return None;
     }
 
@@ -715,12 +718,20 @@ fn inline(workspace: &Workspace, uri: &Url, document: &Document, point: Point) -
     let follows = |node: &Node| {
         node.start_byte() >= whole.end_byte()
             && syntax::ancestors(*node).any(|around| around == body)
+            // The branches of an `if` are parts of it, and only one of them runs.
+            && !syntax::ancestors(*node)
+                .take_while(|around| *around != body)
+                .any(|around| {
+                    matches!(around.kind(), "else_clause" | "elif_clause")
+                        && around.parent() == Some(body)
+                })
     };
     if replaced.is_empty() || !replaced.iter().all(follows) {
         return None;
     }
     // The assignment leaves a status of its own, and before `&` it sets nothing here.
-    let next = whole.next_named_sibling()?;
+    let next = std::iter::successors(whole.next_named_sibling(), Node::next_named_sibling)
+        .find(|next| next.kind() != "comment")?;
     if whole.next_sibling().is_some_and(|next| next.kind() == "&")
         || reads_status(next, document)
         || calls_reader(workspace, uri, document, next)

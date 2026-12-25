@@ -265,6 +265,7 @@ fn commands_that_need_their_place_are_not_extracted() {
         "false\n«echo $?»\n",
         "«false | true»\necho \"${PIPESTATUS[0]}\"\n",
         "«. ./a.sh»\n",
+        "#!/bin/bash\nset -e\n«[ -n \"$x\" ] && echo a»\necho b\n",
         "f() {\n  «command shift»\n}\n",
         "f() {\n  «builtin local x=1»\n}\n",
         "while :; do\n  «for i in 1; do break 2; done»\ndone\n",
@@ -301,6 +302,8 @@ fn a_variable_set_once_is_inlined() {
         "«PATH=/bin\necho $PATH\n",
         "false\n«x=5\necho $? $x\n",
         "«x=5 &\necho $x\n",
+        "false\n«x=5\n# Note.\necho $? $x\n",
+        "if a; then\n  «x=1\nelse\n  echo $x\nfi\n",
         "IFS=,\n«list=a,b\necho $list\n",
         "«n=2\necho $n>a\n",
         "«v=1\necho {$v..3}\n",
@@ -731,6 +734,26 @@ fn a_script_changed_elsewhere_is_read_again() {
         .client
         .request("workspace/symbol", json!({ "query": "more" }));
     assert_eq!(symbols[0]["name"], "more");
+}
+
+#[test]
+fn a_sourced_file_with_any_name_is_read_when_it_comes_back() {
+    let mut project = Project::new(&[("main.sh", ". ./lib\ngreet\n"), ("other.sh", "")]);
+    let library = project.folder.path().join("lib");
+    let other = project.uri("other.sh");
+    for text in [Some("greet() { :; }\n"), None, Some("greet() { :; }\n")] {
+        match text {
+            Some(text) => std::fs::write(&library, text).unwrap(),
+            None => std::fs::remove_file(&library).unwrap(),
+        }
+        project.client.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": other, "type": 1 }] }),
+        );
+        let found = project.at("textDocument/definition", "main.sh", 1, 1);
+        let count = found.as_array().map_or(0, Vec::len);
+        assert_eq!(count, usize::from(text.is_some()), "{text:?}");
+    }
 }
 
 #[test]

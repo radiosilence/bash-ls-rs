@@ -441,6 +441,10 @@ impl Server {
                     self.workspace.refresh(&uri);
                     stale.insert(uri);
                 }
+                // One that was missing for a while may be back.
+                for uri in self.open.keys() {
+                    self.workspace.load_sources(uri);
+                }
                 for change in changes {
                     stale.insert(change.uri.clone());
                     moved |= change.typ != FileChangeType::CHANGED;
