@@ -405,6 +405,48 @@ jobs:
   # job here states the results it depends on rather than relying on the
   # default, which would skip it whenever any job upstream was skipped.
 
+  # A version on crates.io cannot be taken back, so it goes out only once every
+  # check and build has passed. Publishing errors on a version already out, so a
+  # re-run asks the index first, where only a 404 or a missing version means it
+  # is not. --no-verify because this run has already built and tested the
+  # commit.
+  crates:
+    name: Publish to crates.io
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [changes, checks, build]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result == 'success' && needs.checks.result == 'success' && needs.build.result == 'success' && needs.changes.outputs.release == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        with:
+          toolchain: stable
+      # A short-lived token from crates.io's trusted publishing, exchanged for
+      # this workflow's OIDC identity, so no registry secret is kept.
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.changes.outputs.version }}
+        run: |
+          status=$(curl -sS -o index -w '%{http_code}' https://index.crates.io/ba/sh/bash-lsp)
+          case "$status" in
+            200)
+              if grep -qF "\"vers\":\"$VERSION\"" index; then
+                echo "bash-lsp $VERSION is already on crates.io"
+                exit 0
+              fi
+              ;;
+            404) ;;
+            *) echo "::error::cannot tell whether bash-lsp $VERSION is on crates.io: HTTP $status"; exit 1 ;;
+          esac
+          rm index
+          cargo publish --locked --no-verify
+
   # The GitHub release, which is what editors download from: every
   # archive, SHA256SUMS over them, and a build provenance attestation for each
   # (`gh attestation verify <archive> --repo radiosilence/bash-lsp`). The
@@ -417,8 +459,8 @@ jobs:
     name: GitHub release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [changes, checks, build]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result == 'success' && needs.checks.result == 'success' && needs.build.result == 'success' && needs.changes.outputs.release == 'true' }}
+    needs: [changes, checks, build, crates]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result == 'success' && needs.checks.result == 'success' && needs.build.result == 'success' && needs.crates.result == 'success' && needs.changes.outputs.release == 'true' }}
     permissions:
       contents: write
       id-token: write
