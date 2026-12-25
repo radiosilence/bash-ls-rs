@@ -19,8 +19,11 @@ pub struct Source {
     pub span: Span,
     pub target: Result<Url, &'static str>,
     /// Where a `source=` directive names the script, if one does.
-    directive: Option<std::ops::Range<usize>>,
+    directive: Place,
 }
+
+/// Where a directive has a path, in bytes.
+type Place = Option<std::ops::Range<usize>>;
 
 /// The argument of a source command, which says where the script is.
 pub fn argument<'d>(document: &'d Document, source: &Source) -> Option<Node<'d>> {
@@ -262,7 +265,7 @@ fn sourced_path(
     command: Node,
     is_bats: bool,
     document: &Document,
-) -> Option<(Result<String, &'static str>, Option<std::ops::Range<usize>>)> {
+) -> Option<(Result<String, &'static str>, Place)> {
     let name = command
         .named_child(0)
         .filter(|name| name.kind() == "command_name")?;
