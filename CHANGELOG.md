@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+
+- **Moving a script changes what sources it.** So does moving its folder. Scripts changed outside the editor are read again.
+- **Call hierarchy, and links from `source` to its file**, across the scripts that source each other.
+- **Function parameters.** What a function takes is read from how it uses `$1`, `$2` and `shift`, and shown while typing a call and as hints on calls.
+- **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split a declaration from its assignment, and replace backticks, `[` or `function f`, each only where the script does the same after it.
+- **Semantic tokens, folding, selection by syntax, a nested outline and formatting of a selection.**
+
+### Changed
+
+- **bash-lsp is now bash-ls-rs.** The program, the crate, the Homebrew formula and the release archives all have the new name, so an editor starts it with `bash-ls-rs start`. The old name was also that of the GitHub organisation behind bash-language-server.
+- **References and highlights are of one variable or function**, not of every use of its name.
+
+### Fixed
+
+- **`source "$(dirname "$0")/lib.sh"` is followed.**
+- **Turning a ShellCheck rule off for a whole script works in YAML.** The comment went on the line of `run: |` and broke the file.
+
+### Internal
+
+- **Only `main` can publish the crate.** The publish job runs in a GitHub environment that no other branch may use, and crates.io trusts only that environment.
+
 ## 0.1.0
 
 ### Added
