@@ -9,7 +9,7 @@ name: CI/CD
 # protection.
 #
 # CD releases when a push to main changes the version (a merged
-# release pull request, see CLAUDE.md). `bash-lsp` is built for
+# release pull request, see CLAUDE.md). `bash-ls-rs` is built for
 # every platform alongside the checks, the macOS builds signed and notarised;
 # once `Checks` and every build have passed, the archives are published as the
 # GitHub release with checksums and provenance, and the Homebrew formula moves
@@ -292,12 +292,12 @@ jobs:
             gh run cancel "$id" --repo "$GITHUB_REPOSITORY" || true
           done
 
-  # bash-lsp for every platform editors download it for, each on
+  # bash-ls-rs for every platform editors download it for, each on
   # a native runner (both Apple targets on Apple silicon, where x86_64 is a
   # cross-compile Xcode supports). Linux builds are static musl binaries, so
   # one archive runs on any distribution. Archive names are a contract with
   # the editors that download them (see CLAUDE.md): the tarballs hold
-  # `bash-lsp` at their root, the zips `bash-lsp.exe`.
+  # `bash-ls-rs` at their root, the zips `bash-ls-rs.exe`.
   #
   # Never on a pull request: a push to main that changes the code builds every
   # platform, so one that has broken shows there and is fixed forward before a
@@ -356,7 +356,7 @@ jobs:
         uses: radiosilence/blit-workflows/macos-notarise@c8a650dfa5a0fbe012c61eab28f615c1983aee18
         with:
           binaries: |
-            target/${{ matrix.target }}/release/bash-lsp
+            target/${{ matrix.target }}/release/bash-ls-rs
           certificate-p12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           certificate-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           api-key-p8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -368,15 +368,15 @@ jobs:
         if: env.SHIP == 'true'
         run: |
           case "$TARGET" in
-            *-windows-*) pwsh -NoProfile -Command "Compress-Archive -Path target/$TARGET/release/bash-lsp.exe -DestinationPath bash-lsp-$TARGET.zip" ;;
-            *) tar -czvf "bash-lsp-$TARGET.tar.gz" -C "target/$TARGET/release" bash-lsp ;;
+            *-windows-*) pwsh -NoProfile -Command "Compress-Archive -Path target/$TARGET/release/bash-ls-rs.exe -DestinationPath bash-ls-rs-$TARGET.zip" ;;
+            *) tar -czvf "bash-ls-rs-$TARGET.tar.gz" -C "target/$TARGET/release" bash-ls-rs ;;
           esac
       # Kept long enough for a late re-run of a failed publish to find them.
       - if: env.SHIP == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bash-lsp-${{ matrix.target }}
-          path: bash-lsp-${{ matrix.target }}.*
+          name: bash-ls-rs-${{ matrix.target }}
+          path: bash-ls-rs-${{ matrix.target }}.*
           if-no-files-found: error
           retention-days: 90
 
@@ -429,7 +429,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bash-lsp-*
+          pattern: bash-ls-rs-*
           path: ${{ runner.temp }}/archives
           merge-multiple: true
       - name: Check the GitHub release can follow
@@ -457,24 +457,24 @@ jobs:
         name: Look for the version on crates.io
         run: |
           cd "$RUNNER_TEMP"
-          status=$(curl -sS -o index -w '%{http_code}' https://index.crates.io/ba/sh/bash-lsp)
+          status=$(curl -sS -o index -w '%{http_code}' https://index.crates.io/ba/sh/bash-ls-rs)
           case "$status" in
             200) ;;
             404) : > index ;;
-            *) echo "::error::cannot tell whether bash-lsp $VERSION is on crates.io: HTTP $status"; exit 1 ;;
+            *) echo "::error::cannot tell whether bash-ls-rs $VERSION is on crates.io: HTTP $status"; exit 1 ;;
           esac
           if ! grep -qF "\"vers\":\"$VERSION\"" index; then
             echo "missing=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          curl -fsS -o crate.tar.gz "https://static.crates.io/crates/bash-lsp/bash-lsp-$VERSION.crate"
-          tar -xzf crate.tar.gz "bash-lsp-$VERSION/.cargo_vcs_info.json"
-          commit=$(jq -r .git.sha1 "bash-lsp-$VERSION/.cargo_vcs_info.json")
+          curl -fsS -o crate.tar.gz "https://static.crates.io/crates/bash-ls-rs/bash-ls-rs-$VERSION.crate"
+          tar -xzf crate.tar.gz "bash-ls-rs-$VERSION/.cargo_vcs_info.json"
+          commit=$(jq -r .git.sha1 "bash-ls-rs-$VERSION/.cargo_vcs_info.json")
           if [ "$commit" != "$GITHUB_SHA" ]; then
-            echo "::error::bash-lsp $VERSION on crates.io was built from $commit, not $GITHUB_SHA. Re-run the failed jobs of that commit's run, or release a new version."
+            echo "::error::bash-ls-rs $VERSION on crates.io was built from $commit, not $GITHUB_SHA. Re-run the failed jobs of that commit's run, or release a new version."
             exit 1
           fi
-          echo "bash-lsp $VERSION is already on crates.io, from this commit"
+          echo "bash-ls-rs $VERSION is already on crates.io, from this commit"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
         if: steps.published.outputs.missing == 'true'
         with:
@@ -493,7 +493,7 @@ jobs:
 
   # The GitHub release, which is what editors download from: every
   # archive, SHA256SUMS over them, and a build provenance attestation for each
-  # (`gh attestation verify <archive> --repo radiosilence/bash-lsp`). The
+  # (`gh attestation verify <archive> --repo radiosilence/bash-ls-rs`). The
   # action creates the tag through the API, on the commit that was built:
   # GitHub refuses a git push of it from the workflow token for any commit that
   # changes a workflow. A re-run finds the release and tag and fills in what is
@@ -523,23 +523,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bash-lsp-*
+          pattern: bash-ls-rs-*
           path: artifacts
           merge-multiple: true
       - name: Checksums
         working-directory: artifacts
         run: |
-          count=$(find . -maxdepth 1 \( -name 'bash-lsp-*.tar.gz' -o -name 'bash-lsp-*.zip' \) | wc -l)
+          count=$(find . -maxdepth 1 \( -name 'bash-ls-rs-*.tar.gz' -o -name 'bash-ls-rs-*.zip' \) | wc -l)
           if [ "$count" -ne 6 ]; then
             echo "::error::expected 6 archives, found $count"
             ls -l
             exit 1
           fi
-          sha256sum bash-lsp-* > SHA256SUMS
+          sha256sum bash-ls-rs-* > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: artifacts/bash-lsp-*
+          subject-path: artifacts/bash-ls-rs-*
       - name: Release notes
         run: |
           awk -v h="## $VERSION" '$0==h{f=1;next} f&&/^## /{exit} f' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
@@ -556,7 +556,7 @@ jobs:
           body_path: ${{ runner.temp }}/notes.md
           fail_on_unmatched_files: true
           files: |
-            artifacts/bash-lsp-*
+            artifacts/bash-ls-rs-*
             artifacts/SHA256SUMS
 
   # After the release, so the formula never names an archive that does not
@@ -578,17 +578,17 @@ jobs:
           path: tap
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bash-lsp-*
+          pattern: bash-ls-rs-*
           path: artifacts
           merge-multiple: true
       - name: Write the formula
         run: |
-          sha() { sha256sum "artifacts/bash-lsp-$1.tar.gz" | cut -d' ' -f1; }
+          sha() { sha256sum "artifacts/bash-ls-rs-$1.tar.gz" | cut -d' ' -f1; }
           mac_arm=$(sha aarch64-apple-darwin); mac_intel=$(sha x86_64-apple-darwin)
           linux_arm=$(sha aarch64-unknown-linux-musl); linux_intel=$(sha x86_64-unknown-linux-musl)
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
-          cat > tap/Formula/bash-lsp.rb <<FORMULA
-          class BashLsp < Formula
+          cat > tap/Formula/bash-ls-rs.rb <<FORMULA
+          class BashLsRs < Formula
             desc "Language server for bash, with ShellCheck and shfmt"
             homepage "https://github.com/$GITHUB_REPOSITORY"
             version "$VERSION"
@@ -597,41 +597,41 @@ jobs:
             depends_on "shfmt" => :recommended
             on_macos do
               on_arm do
-                url "$base/bash-lsp-aarch64-apple-darwin.tar.gz"
+                url "$base/bash-ls-rs-aarch64-apple-darwin.tar.gz"
                 sha256 "$mac_arm"
               end
               on_intel do
-                url "$base/bash-lsp-x86_64-apple-darwin.tar.gz"
+                url "$base/bash-ls-rs-x86_64-apple-darwin.tar.gz"
                 sha256 "$mac_intel"
               end
             end
             on_linux do
               on_arm do
-                url "$base/bash-lsp-aarch64-unknown-linux-musl.tar.gz"
+                url "$base/bash-ls-rs-aarch64-unknown-linux-musl.tar.gz"
                 sha256 "$linux_arm"
               end
               on_intel do
-                url "$base/bash-lsp-x86_64-unknown-linux-musl.tar.gz"
+                url "$base/bash-ls-rs-x86_64-unknown-linux-musl.tar.gz"
                 sha256 "$linux_intel"
               end
             end
             def install
-              bin.install "bash-lsp"
+              bin.install "bash-ls-rs"
             end
             test do
-              assert_match version.to_s, shell_output("#{bin}/bash-lsp --version")
+              assert_match version.to_s, shell_output("#{bin}/bash-ls-rs --version")
             end
           end
           FORMULA
       - name: Push it
         working-directory: tap
         run: |
-          git add Formula/bash-lsp.rb
+          git add Formula/bash-ls-rs.rb
           if git diff --cached --quiet; then
             echo "the formula is already at $VERSION"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "bash-lsp $VERSION"
+          git commit -m "bash-ls-rs $VERSION"
           git push

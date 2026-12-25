@@ -218,7 +218,7 @@ fn without_places(answers: BTreeMap<String, Answers>) -> BTreeMap<String, Answer
 
 fn check(name: &str, answers: &BTreeMap<String, Answers>) {
     let path = folder("reference").join(name).with_extension("json");
-    if std::env::var_os("BASH_LSP_RECORD").is_some() {
+    if std::env::var_os("BASH_LS_RS_RECORD").is_some() {
         std::fs::write(&path, serde_json::to_string_pretty(answers).unwrap() + "\n").unwrap();
         return;
     }

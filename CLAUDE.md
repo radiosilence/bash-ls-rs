@@ -1,4 +1,4 @@
-# bash-lsp
+# bash-ls-rs
 
 A language server for bash and POSIX sh, ported from [bash-language-server](https://github.com/bash-lsp/bash-language-server). README.md has the settings and the differences. The [kōan standard](https://github.com/radiosilence/koan/blob/main/STANDARD.md) applies throughout. zsh is out of scope: its grammar, builtins and linting have too little in common with bash's.
 
@@ -52,4 +52,4 @@ One loop in `src/server.rs` owns every script, parses it and answers from it. Wh
 - **Settings keep bash-language-server's names and variables**, so an editor set up for it needs no change.
 - **A program that is missing or fails costs only its own feature.**
 - **ShellCheck's rules are never copied here.** It is GPL and this is MIT; it stays a program that is run.
-- **The release archive names are a contract with whatever downloads them**: `bash-lsp-<target>.tar.gz`, or `.zip` on Windows.
+- **The release archive names are a contract with whatever downloads them**: `bash-ls-rs-<target>.tar.gz`, or `.zip` on Windows.
