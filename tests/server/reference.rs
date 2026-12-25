@@ -434,10 +434,18 @@ fn findings_and_fixes_are_alike() {
                         ));
                     };
                     for action in actions.as_array().unwrap() {
-                        add(
-                            action["title"].as_str().unwrap(),
-                            normal(action["edit"].clone()),
-                        );
+                        let title = action["title"].as_str().unwrap();
+                        let mut edit = action["edit"].to_string();
+                        // Above the first command rather than above the empty line before it,
+                        // where the script may be in a YAML file.
+                        if title.ends_with("for the entire file")
+                            && text.starts_with("\n ")
+                            && let Some((before, rest)) = edit.split_once("\"newText\":\"")
+                        {
+                            edit = format!("{before}\"newText\":\"{}", rest.trim_start())
+                                .replace("\"line\":1", "\"line\":0");
+                        }
+                        add(title, normal(serde_json::from_str(&edit).unwrap()));
                     }
                     add("finding", normal(diagnostic.clone()));
                 }
