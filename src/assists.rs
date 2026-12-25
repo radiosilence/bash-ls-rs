@@ -42,13 +42,13 @@ pub fn assists(
     );
     let mut found = Vec::new();
     if let Some(selection) = selection {
-        found.extend(extract_variable(document, selection));
-        found.extend(extract_function(document, selection));
+        found.extend(extract_variable(workspace, uri, document, selection));
+        found.extend(extract_function(workspace, uri, document, selection));
     }
     let point = document.point(range.start);
     found.extend(inline(workspace, uri, document, point));
     if let Some(node) = document.node_at(point) {
-        found.extend(rewrites(document, node, is_bash));
+        found.extend(rewrites(workspace, uri, document, node, is_bash));
     }
     found
         .into_iter()
@@ -152,7 +152,81 @@ fn statement(node: Node) -> Option<(Node, bool)> {
     }
 }
 
-fn extract_variable(document: &Document, selection: Span) -> Option<Assist> {
+/// Whether `node` reads what the command before it left: its status, or those of its pipeline.
+fn reads_status(node: Node, document: &Document) -> bool {
+    let mut reads = false;
+    syntax::walk(node, |node, _| {
+        reads |= match node.kind() {
+            "special_variable_name" => matches!(document.source(node), "?" | "_"),
+            "variable_name" => matches!(document.source(node), "PIPESTATUS" | "_"),
+            _ => false,
+        };
+        true
+    });
+    reads
+}
+
+/// Whether a failing command might end the script, or run a trap, where it is on its own. Without
+/// a `#!` line the script may be part of another file, whose runner decides that.
+fn may_stop(workspace: &Workspace, uri: &Url, document: &Document) -> bool {
+    let sets_it = |text: &str| {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        text.contains("errexit")
+            || words.contains(&"ERR")
+            || text
+                .lines()
+                .next()
+                .filter(|line| line.starts_with("#!"))
+                .is_some_and(|line| line.split_whitespace().skip(1).any(is_errexit))
+            || words
+                .windows(2)
+                .any(|pair| pair[0].ends_with("set") && is_errexit(pair[1]))
+    };
+    !document.text().starts_with("#!")
+        || workspace
+            .related(uri)
+            .iter()
+            .filter_map(|uri| workspace.document(uri))
+            .any(|document| sets_it(document.text()))
+}
+
+fn is_errexit(option: &str) -> bool {
+    option.starts_with('-') && !option.starts_with("--") && option.contains('e')
+}
+
+/// Whether anything in the command `statement` that is expanded before `node` might change what
+/// `node` turns into.
+fn follows_a_change(node: Node, statement: Node, document: &Document) -> bool {
+    let runs = !syntax::descendants(
+        node,
+        &["command_substitution", "process_substitution"],
+        node.start_position(),
+    )
+    .is_empty();
+    let mut changed = false;
+    syntax::walk(statement, |before, _| {
+        if before.start_byte() >= node.start_byte() {
+            return false;
+        }
+        if before.end_byte() <= node.start_byte() {
+            changed |= match before.kind() {
+                "variable_assignment" | "arithmetic_expansion" => true,
+                "command_substitution" | "process_substitution" => runs,
+                "expansion" => document.source(before).contains('='),
+                _ => false,
+            };
+        }
+        true
+    });
+    changed
+}
+
+fn extract_variable(
+    workspace: &Workspace,
+    uri: &Url,
+    document: &Document,
+    selection: Span,
+) -> Option<Assist> {
     let node = document
         .root()
         .named_descendant_for_point_range(selection.start, selection.end)
@@ -188,9 +262,7 @@ fn extract_variable(document: &Document, selection: Span) -> Option<Assist> {
     if matches!(
         parent.kind(),
         "command_name" | "function_definition" | "case_item" | "heredoc_body" | "heredoc_redirect"
-    ) || text.contains("$@")
-        || text.contains("$*")
-        || text.contains("[@]")
+    ) || functions::is_many(node, document) && !is_bare_substitution(node)
         || (parent.kind() == "binary_expression"
             && parent
                 .child_by_field_name("operator")
@@ -206,10 +278,36 @@ fn extract_variable(document: &Document, selection: Span) -> Option<Assist> {
         return None;
     }
     let (statement, first) = statement(node)?;
-    if expands && !first {
+    // Arithmetic, ranges and what is inside `${…}` have rules of their own for quotes, and may
+    // not be expanded at all.
+    let is_special = syntax::ancestors(node)
+        .take_while(|around| *around != statement)
+        .chain([statement])
+        .any(|around| match around.kind() {
+            "expansion"
+            | "arithmetic_expansion"
+            | "brace_expression"
+            | "subscript"
+            | "ternary_expression"
+            | "c_style_for_statement" => true,
+            "binary_expression" => around
+                .child_by_field_name("operator")
+                .is_some_and(|operator| matches!(document.source(operator), "&&" | "||")),
+            _ => around.child(0).is_some_and(|open| open.kind() == "(("),
+        });
+    if is_special
+        || reads_status(statement, document)
+        || (expands && (!first || follows_a_change(node, statement, document)))
+    {
         return None;
     }
-    let name = fresh(document, "value");
+    // `local` hides the status of what it is given; an assignment on its own has it.
+    let runs =
+        !syntax::descendants(node, &["command_substitution"], node.start_position()).is_empty();
+    if runs && !in_function(statement) && may_stop(workspace, uri, document) {
+        return None;
+    }
+    let name = fresh(workspace, uri, "value");
     let value = if in_string {
         format!("\"{text}\"")
     } else {
@@ -257,13 +355,42 @@ fn is_plain(character: char) -> bool {
     character.is_alphanumeric() || "_./:@%+,-".contains(character)
 }
 
-/// `name`, or the first of `name2`, `name3` and so on that the script does not use.
-fn fresh(document: &Document, name: &str) -> String {
+/// `$(…)` as a whole argument, which is split alike when its value comes from a variable.
+fn is_bare_substitution(node: Node) -> bool {
+    node.kind() == "command_substitution"
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|character: char| !character.is_alphanumeric() && character != '_')
+}
+
+/// How often a script says `name` anywhere but in its comments, as text in a `trap` included.
+fn count(document: &Document, name: &str) -> usize {
+    let mut comments = 0;
+    syntax::walk(document.root(), |node, _| {
+        if node.kind() == "comment" {
+            comments += words(document.source(node))
+                .filter(|word| *word == name)
+                .count();
+        }
+        true
+    });
+    words(document.text()).filter(|word| *word == name).count() - comments
+}
+
+/// Whether bash or the programs it runs may read a variable of this name on their own.
+fn is_environment(name: &str) -> bool {
+    !name.contains(|letter: char| letter.is_lowercase())
+}
+
+/// `name`, or the first of `name2`, `name3` and so on that no script running with this one uses.
+fn fresh(workspace: &Workspace, uri: &Url, name: &str) -> String {
+    let related = workspace.related(uri);
     let used = |name: &str| {
-        document
-            .text()
-            .split(|character: char| !character.is_alphanumeric() && character != '_')
-            .any(|word| word == name)
+        related
+            .iter()
+            .filter_map(|uri| workspace.document(uri))
+            .any(|document| words(document.text()).any(|word| word == name))
     };
     if !used(name) {
         return name.to_owned();
@@ -274,7 +401,12 @@ fn fresh(document: &Document, name: &str) -> String {
         .expect("a script uses finitely many names")
 }
 
-fn extract_function(document: &Document, selection: Span) -> Option<Assist> {
+fn extract_function(
+    workspace: &Workspace,
+    uri: &Url,
+    document: &Document,
+    selection: Span,
+) -> Option<Assist> {
     let node = document
         .root()
         .named_descendant_for_point_range(selection.start, selection.end)?;
@@ -304,6 +436,8 @@ fn extract_function(document: &Document, selection: Span) -> Option<Assist> {
         || matches!(&chosen[..], [only] if only.kind() == "function_definition")
         // A call before the function's own definition would find nothing.
         || parent.has_error()
+        // A call leaves one status where a pipeline leaves several.
+        || document.text().contains("PIPESTATUS")
     {
         return None;
     }
@@ -325,6 +459,8 @@ fn extract_function(document: &Document, selection: Span) -> Option<Assist> {
                         Some("return" | "shift" | "set" | "getopts" | "local" | "caller") => {
                             safe = false
                         }
+                        // What these declare would be the new function's too.
+                        Some("source" | "." | "load" | "eval") => safe = false,
                         Some("break" | "continue") => {
                             safe &= syntax::ancestor(
                                 node,
@@ -335,6 +471,7 @@ fn extract_function(document: &Document, selection: Span) -> Option<Assist> {
                         _ => {}
                     }
                 }
+                "for_statement" if functions::is_over_arguments(node) => takes_arguments = true,
                 "variable_name" if text != "0" && text.parse::<usize>().is_ok() => {
                     takes_arguments = true
                 }
@@ -406,7 +543,7 @@ fn extract_function(document: &Document, selection: Span) -> Option<Assist> {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let name = fresh(document, "extracted");
+    let name = fresh(workspace, uri, "extracted");
     let arguments = if takes_arguments { " \"$@\"" } else { "" };
     let tail = if document.text()[..ends].ends_with(';') {
         ";"
@@ -458,12 +595,23 @@ fn inline(workspace: &Workspace, uri: &Url, document: &Document, point: Point) -
         }
         _ => point,
     };
-    let target = rename::target(document, point).filter(|target| target.kind == Kind::Variable)?;
+    let target = rename::target(document, point)
+        .filter(|target| target.kind == Kind::Variable && !is_environment(&target.name))?;
     let uses = workspace.uses(uri, document.position(point), &target);
     let [(script, uses)] = &uses[..] else {
         return None;
     };
     if script != uri {
+        return None;
+    }
+    // Anything else with the name might read it: a function called from here, or text in a `trap`.
+    let mentioned: usize = workspace
+        .related(uri)
+        .iter()
+        .filter_map(|uri| workspace.document(uri))
+        .map(|document| count(document, &target.name))
+        .sum();
+    if mentioned != uses.len() {
         return None;
     }
     let mut assignment = None;
@@ -571,7 +719,13 @@ fn statement_line(document: &Document, node: Node) -> Span {
     }
 }
 
-fn rewrites(document: &Document, node: Node, is_bash: bool) -> Vec<Assist> {
+fn rewrites(
+    workspace: &Workspace,
+    uri: &Url,
+    document: &Document,
+    node: Node,
+    is_bash: bool,
+) -> Vec<Assist> {
     let rewrite = |title: &str, edits| Assist {
         title: title.into(),
         kind: CodeActionKind::REFACTOR_REWRITE,
@@ -597,9 +751,12 @@ fn rewrites(document: &Document, node: Node, is_bash: bool) -> Vec<Assist> {
                             && document.source(around).starts_with('`')
                     }) =>
             {
+                let inside = &text[1..text.len() - 1];
+                // `$((` starts arithmetic.
+                let space = if inside.starts_with('(') { " " } else { "" };
                 found.push(rewrite(
                     "Replace backticks with `$(…)`",
-                    vec![(Span::of(node), format!("$({})", &text[1..text.len() - 1]))],
+                    vec![(Span::of(node), format!("$({space}{inside})"))],
                 ));
             }
             "simple_expansion" => {
@@ -622,9 +779,11 @@ fn rewrites(document: &Document, node: Node, is_bash: bool) -> Vec<Assist> {
                     found.push(assist);
                 }
             }
-            "declaration_command" => found.extend(split_declaration(document, node)),
+            "declaration_command" => {
+                found.extend(split_declaration(workspace, uri, document, node));
+            }
             "if_statement" => found.extend(invert(document, node)),
-            "function_definition" => {
+            "function_definition" if is_bash => {
                 if let (Some(name), Some(body)) = (
                     node.child_by_field_name("name"),
                     node.child_by_field_name("body"),
@@ -660,22 +819,39 @@ fn rewrites(document: &Document, node: Node, is_bash: bool) -> Vec<Assist> {
 fn double_brackets(document: &Document, node: Node) -> Option<Assist> {
     let text = document.source(node);
     let inner = text.strip_prefix('[')?.strip_suffix(']')?;
-    let is_other = |word: &str| matches!(word, "-a" | "-o" | "<" | ">" | "(" | ")");
-    if inner.contains('\\') || inner.split_whitespace().any(is_other) {
+    if inner.contains('\\') || document.text().contains("nocasematch") {
         return None;
     }
-    // Unquoted, the right of `=` is a pattern in `[[`.
-    let mut patterns = false;
-    syntax::walk(node, |node, _| {
-        if node.kind() == "binary_expression"
-            && let Some(right) = syntax::last_child(node)
-        {
-            patterns |= !matches!(right.kind(), "string" | "raw_string" | "number")
-                && !document.source(right).chars().all(is_plain);
+    // Unquoted, `[` splits a word and looks for files where `[[` takes it as it is or as a
+    // pattern, and `[[` works out both sides of `-eq` and its like.
+    let mut bare = String::new();
+    let mut from = node.start_byte() + 1;
+    for quoted in syntax::descendants(node, &["string", "raw_string"], node.start_position()) {
+        if quoted.start_byte() >= from {
+            bare.push_str(&document.text()[from..quoted.start_byte()]);
+            bare.push_str("quoted");
+            from = quoted.end_byte();
         }
-        true
-    });
-    (!patterns).then(|| Assist {
+    }
+    bare.push_str(&document.text()[from..node.end_byte() - 1]);
+    let is_other = |word: &str| {
+        matches!(
+            word,
+            "-a" | "-o" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+        )
+    };
+    let is_known = |character: char| {
+        is_plain(character) || character.is_whitespace() || matches!(character, '=' | '!')
+    };
+    let last = bare.split_whitespace().last()?;
+    if !bare.chars().all(is_known)
+        || bare.split_whitespace().any(is_other)
+        // `[ -n ]` asks whether `-n` is empty; `[[ -n ]]` is an error.
+        || last.starts_with(['-', '=', '!'])
+    {
+        return None;
+    }
+    Some(Assist {
         title: "Replace `[` with `[[`".into(),
         kind: CodeActionKind::REFACTOR_REWRITE,
         edits: vec![(Span::of(node), format!("[[{inner}]]"))],
@@ -683,7 +859,12 @@ fn double_brackets(document: &Document, node: Node) -> Option<Assist> {
 }
 
 /// `local a=$(b)` as two commands, so that the status of `b` is not lost.
-fn split_declaration(document: &Document, node: Node) -> Option<Assist> {
+fn split_declaration(
+    workspace: &Workspace,
+    uri: &Url,
+    document: &Document,
+    node: Node,
+) -> Option<Assist> {
     let builtin = document.source(node.child(0)?);
     let assignment = node.child(1).filter(|_| node.child_count() == 2)?;
     let (name, value) = (
@@ -697,6 +878,23 @@ fn split_declaration(document: &Document, node: Node) -> Option<Assist> {
     }
     is_statement(node, node.parent()?).then_some(())?;
     let (name, assignment) = (document.source(name), document.source(assignment));
+    if builtin == "local" {
+        // `local x` hides the `x` there was from whatever works out the value.
+        let functions = functions::Functions::of(workspace, uri);
+        let calls = syntax::descendants(value, &["command"], value.start_position())
+            .into_iter()
+            .filter_map(functions::command_name)
+            .any(|command| functions.has(document.source(command)));
+        let function = syntax::ancestor(node, &["function_definition"])?;
+        let within = words(document.source(function)).filter(|word| *word == name);
+        let everywhere = words(document.text()).filter(|word| *word == name);
+        if is_environment(name)
+            || words(document.source(value)).any(|word| word == name)
+            || (calls && within.count() != everywhere.count())
+        {
+            return None;
+        }
+    }
     let start = node.start_position();
     let before = &document.line(start.row)?[..start.column];
     let separator = if before.trim().is_empty() {
@@ -736,7 +934,16 @@ fn invert(document: &Document, node: Node) -> Option<Assist> {
         "command" | "test_command" => format!("! {source}"),
         _ => return None,
     };
-    if document.source(node).contains("$?") {
+    let mut leaves = reads_status(node, document);
+    syntax::walk(node, |node, _| {
+        // On its own, either gives back the status of the condition.
+        leaves |= node.kind() == "command"
+            && functions::command_name(node)
+                .is_some_and(|name| matches!(document.source(name), "return" | "exit"))
+            && functions::arguments(node).is_empty();
+        true
+    });
+    if leaves {
         return None;
     }
     let other = children[other];

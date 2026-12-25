@@ -10,6 +10,7 @@ use lsp_types::Url;
 use tree_sitter::Node;
 
 use crate::document::{Document, Span};
+use crate::functions;
 use crate::shellcheck::directive::Directives;
 use crate::syntax;
 
@@ -17,6 +18,8 @@ pub struct Source {
     /// The whole command.
     pub span: Span,
     pub target: Result<Url, &'static str>,
+    /// Where a `source=` directive names the script, if one does.
+    directive: Option<std::ops::Range<usize>>,
 }
 
 /// The argument of a source command, which says where the script is.
@@ -40,75 +43,189 @@ pub fn moved(
     root: Option<&Path>,
     target: &Path,
 ) -> Option<(Span, String)> {
-    let argument = argument(document, source)?;
     let was = source.target.as_ref().ok()?.to_file_path().ok()?;
-    let text = document.source(argument);
-    let quoted = text.starts_with(['"', '\'']);
-    let inside = if quoted { syntax::unquoted(text) } else { text };
-    // What comes before the path proper: nothing, or one expansion for a folder.
-    let written = match syntax::literal(argument, document.text()) {
-        Some(_) => inside,
-        None => {
-            let (expansion, rest) = split_expansion(inside)?;
-            debug_assert!(inside.starts_with(expansion));
-            rest
-        }
+    let written = written(document, source)?;
+    let path = &document.text()[written.bytes.clone()];
+    let argument = argument(document, source)?;
+    let is_load = functions::command_name(argument.parent()?)
+        .is_some_and(|name| document.source(name) == "load");
+    // Bats' `load` adds `.bash` itself.
+    let shortened = |path: &Path| {
+        path.to_str()
+            .and_then(|path| path.strip_suffix(".bash"))
+            .map(PathBuf::from)
     };
-    let prefix = &inside[..inside.len() - written.len()];
-    let path = Path::new(written.trim_start_matches('/'));
-    let text = if prefix.is_empty() && written.starts_with(['/', '~']) {
+    let (is_short, new) = match shortened(&was) {
+        Some(_) if is_load && !path.ends_with(".bash") => {
+            (true, shortened(target).unwrap_or_else(|| target.to_owned()))
+        }
+        _ => (false, target.to_owned()),
+    };
+    let finds = |base: &Path, path: &str| {
+        let found = normal(&base.join(path));
+        found == was || (is_short && shortened(&was).as_ref() == Some(&found))
+    };
+    let new = if written.folder == Folder::None && path.starts_with(['/', '~']) {
         if was == target {
             return None;
         }
-        target.to_str()?.to_owned()
+        new.to_str()?.to_owned()
     } else {
+        let path = path.trim_start_matches('/');
+        let in_folder = finds(folder.0, path);
+        let in_root = root.filter(|root| finds(root, path));
         // Whichever folder makes the path work now is the one it is relative to.
-        let base = if normal(&folder.0.join(path)) == was {
-            folder.1
-        } else {
-            root.filter(|root| normal(&root.join(path)) == was)?
+        let base = match written.folder {
+            Folder::None | Folder::Own if in_folder => folder.1,
+            // What an expansion holds is not known, except that moving this script leaves it alone.
+            Folder::Unknown if in_folder && folder.0 == folder.1 => folder.0,
+            _ => in_root?,
         };
-        let relative = crate::completion::relative_path(base, target);
-        let relative = match written.strip_prefix("./") {
-            Some(_) if !relative.starts_with("..") => format!("./{relative}"),
-            _ => relative,
-        };
-        let slash = if prefix.is_empty() { "" } else { "/" };
-        format!("{prefix}{slash}{relative}")
+        let relative = crate::completion::relative_path(base, &new);
+        match written.folder {
+            // Bash looks for a name without a slash on the `PATH`.
+            Folder::None if !is_load && !written.in_comment && !relative.contains('/') => {
+                format!("./{relative}")
+            }
+            Folder::None if path.starts_with("./") && !relative.starts_with("..") => {
+                format!("./{relative}")
+            }
+            Folder::None => relative,
+            Folder::Own | Folder::Unknown => format!("/{relative}"),
+        }
     };
-    if text == inside {
+    if new == path {
         return None;
     }
     let is_plain =
         |character: char| character.is_alphanumeric() || "_./-+@%:,~".contains(character);
-    let rest = &text[prefix.len()..];
-    let text = if quoted {
-        if rest.contains(['"', '\'', '$', '`', '\\']) {
-            return None;
-        }
-        format!(
-            "{}{text}{}",
-            &document.source(argument)[..1],
-            &document.source(argument)[..1]
-        )
-    } else if rest.chars().all(is_plain) {
-        text
-    } else if rest.contains(['"', '$', '`', '\\']) {
+    let text = if new.chars().all(is_plain) {
+        new
+    } else if written.in_comment || new.contains(['"', '\'', '$', '`', '\\']) {
         return None;
+    } else if written.in_quotes {
+        new
     } else {
-        format!("\"{text}\"")
+        format!("\"{new}\"")
     };
-    Some((Span::of(argument), text))
+    let bytes = written.bytes;
+    Some((
+        Span {
+            start: document.point_at(bytes.start),
+            end: document.point_at(bytes.end),
+        },
+        text,
+    ))
 }
 
-/// `$folder/a.sh`, `${folder}/a.sh` or `$(…)/a.sh` as its folder and `/a.sh`.
-fn split_expansion(text: &str) -> Option<(&str, &str)> {
-    let at = text
-        .rfind(['}', ')'])
-        .map_or_else(|| text.find('/'), |end| Some(end + 1))?;
-    let (expansion, rest) = text.split_at(at);
-    (expansion.starts_with('$') && rest.starts_with('/') && !rest.contains('$'))
-        .then_some((expansion, rest))
+/// The part of a script that is the path of what it sources.
+struct Written {
+    bytes: std::ops::Range<usize>,
+    folder: Folder,
+    in_quotes: bool,
+    in_comment: bool,
+}
+
+/// What comes before a path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Folder {
+    None,
+    /// An expansion that is the folder of the script it is in.
+    Own,
+    /// Some other expansion.
+    Unknown,
+}
+
+fn written(document: &Document, source: &Source) -> Option<Written> {
+    if let Some(bytes) = source.directive.clone() {
+        return Some(Written {
+            bytes,
+            folder: Folder::None,
+            in_quotes: false,
+            in_comment: true,
+        });
+    }
+    let argument = argument(document, source)?;
+    let whole = argument.byte_range();
+    let first = if argument.kind() == "concatenation" {
+        argument.named_child(0)?
+    } else {
+        argument
+    };
+    if syntax::literal(argument, document.text()).is_some() {
+        let in_quotes = matches!(argument.kind(), "string" | "raw_string");
+        // Quotes in the middle leave no one place to write to.
+        if !in_quotes && document.source(argument).contains(['"', '\'']) {
+            return None;
+        }
+        let inset = usize::from(in_quotes);
+        return Some(Written {
+            bytes: whole.start + inset..whole.end - inset,
+            folder: Folder::None,
+            in_quotes,
+            in_comment: false,
+        });
+    }
+    let expansion = if first.kind() == "string" {
+        first.named_child(0)?
+    } else {
+        first
+    };
+    let folder = if is_own_folder(expansion, document) {
+        Folder::Own
+    } else {
+        Folder::Unknown
+    };
+    let (bytes, in_quotes) = if argument.kind() == "string" {
+        (expansion.end_byte()..whole.end - 1, true)
+    } else {
+        // `"$folder"/a.sh`: only where the quotes hold no more than the folder.
+        let quote = usize::from(first.kind() == "string");
+        if first.end_byte() != expansion.end_byte() + quote {
+            return None;
+        }
+        (first.end_byte()..whole.end, false)
+    };
+    let path = &document.text()[bytes.clone()];
+    (path.starts_with('/') && !path.contains(['"', '\'', '$', '`', '\\'])).then_some(Written {
+        bytes,
+        folder,
+        in_quotes,
+        in_comment: false,
+    })
+}
+
+/// Whether an expansion is worked out from where its script is, or is a variable only ever set to
+/// that.
+fn is_own_folder(expansion: Node, document: &Document) -> bool {
+    let says_so = |text: &str| {
+        ["$0", "${0", "BASH_SOURCE"]
+            .iter()
+            .any(|name| text.contains(name))
+            && !text.contains("..")
+    };
+    if says_so(document.source(expansion)) {
+        return true;
+    }
+    let Some(name) = syntax::first_variable(expansion).filter(|_| syntax::is_expansion(expansion))
+    else {
+        return false;
+    };
+    let name = document.source(name);
+    let mut values = Vec::new();
+    syntax::walk(document.root(), |node, _| {
+        if node.kind() == "variable_assignment"
+            && let Some(set) = node.child_by_field_name("name")
+            && document.source(set) == name
+        {
+            values.push(node.child_by_field_name("value"));
+        }
+        true
+    });
+    !values.is_empty()
+        && values
+            .iter()
+            .all(|value| value.is_some_and(|value| says_so(document.source(value))))
 }
 
 pub fn find(document: &Document, uri: &Url, root: Option<&Path>) -> Vec<Source> {
@@ -125,13 +242,14 @@ pub fn find(document: &Document, uri: &Url, root: Option<&Path>) -> Vec<Source> 
     let mut sources = Vec::new();
     syntax::walk(document.root(), |node, _| {
         if node.kind() == "command"
-            && let Some(path) = sourced_path(node, is_bats, document)
+            && let Some((path, directive)) = sourced_path(node, is_bats, document)
         {
             let target = path
                 .and_then(|path| resolve(&path, &folders, is_bats).ok_or("failed to resolve path"));
             sources.push(Source {
                 span: Span::of(node),
                 target,
+                directive,
             });
         }
         true
@@ -144,7 +262,7 @@ fn sourced_path(
     command: Node,
     is_bats: bool,
     document: &Document,
-) -> Option<Result<String, &'static str>> {
+) -> Option<(Result<String, &'static str>, Option<std::ops::Range<usize>>)> {
     let name = command
         .named_child(0)
         .filter(|name| name.kind() == "command_name")?;
@@ -167,7 +285,14 @@ fn sourced_path(
         let directives = Directives::parse(document.source(comment));
         match directives.source {
             Some(path) if path == "/dev/null" => return None,
-            Some(path) => return Some(Ok(path)),
+            Some(path) => {
+                let place = document
+                    .source(comment)
+                    .find(&format!("source={path}"))
+                    .map(|at| comment.start_byte() + at + "source=".len());
+                let place = place.map(|start| start..start + path.len());
+                return Some((Ok(path), place));
+            }
             // "Not following", which whoever disabled it knows about.
             None if directives.disables(1091) => return None,
             None => {}
@@ -177,13 +302,14 @@ fn sourced_path(
             .filter(|folder| folder != "SCRIPTDIR")
             && argument.kind() == "word"
         {
-            return Some(Ok(format!("{folder}/{}", document.source(argument))));
+            let path = format!("{folder}/{}", document.source(argument));
+            return Some((Ok(path), None));
         }
     }
 
     let path =
         syntax::literal(argument, document.text()).or_else(|| after_expansion(argument, document));
-    Some(path.ok_or("non-constant source not supported"))
+    Some((path.ok_or("non-constant source not supported"), None))
 }
 
 /// `"$directory/lib.sh"` as `./lib.sh`: what follows an expansion the path begins with.

@@ -173,6 +173,7 @@ pub fn edits_within(text: &str, formatted: &str, range: Range) -> Vec<TextEdit> 
     } else {
         range.end.line
     };
+    let before: Vec<&str> = text.split_inclusive('\n').collect();
     let lines: Vec<&str> = formatted.split_inclusive('\n').collect();
     let line = |row: usize| Position::new(u32::try_from(row).unwrap_or(u32::MAX), 0);
     TextDiff::from_lines(text, formatted)
@@ -181,8 +182,13 @@ pub fn edits_within(text: &str, formatted: &str, range: Range) -> Vec<TextEdit> 
         .filter(|change| change.tag() != DiffTag::Equal)
         .flat_map(|change| {
             let (old, new) = (change.old_range(), change.new_range());
-            // Lines changed one for one can be taken one by one.
-            if old.len() == new.len() {
+            // Lines that differ only in their spaces can be taken one by one. Any others may have
+            // been joined or split, and make sense only together.
+            let words = |line: &str| line.split_whitespace().collect::<String>();
+            if old.len() == new.len()
+                && (old.clone().zip(new.clone()))
+                    .all(|(old, new)| words(before[old]) == words(lines[new]))
+            {
                 old.zip(new)
                     .map(|(old, new)| (old..old + 1, new..new + 1))
                     .collect()

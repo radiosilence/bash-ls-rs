@@ -133,6 +133,9 @@ pub fn parameters(function: Node, document: &Document) -> Vec<Parameter> {
                 "special_variable_name" if matches!(document.source(node), "@" | "*") => {
                     rest.get_or_insert_with(|| all("@"));
                 }
+                "for_statement" if is_over_arguments(node) => {
+                    rest.get_or_insert_with(|| all("@"));
+                }
                 _ => {}
             }
             node.kind() != "function_definition"
@@ -153,6 +156,14 @@ pub fn parameters(function: Node, document: &Document) -> Vec<Parameter> {
         })
         .chain(rest)
         .collect()
+}
+
+/// `for a; do`, which goes through `"$@"` without saying so.
+pub fn is_over_arguments(node: Node) -> bool {
+    node.kind() == "for_statement"
+        && !syntax::children(node)
+            .iter()
+            .any(|word| word.kind() == "in")
 }
 
 fn all(name: &str) -> Parameter {
@@ -214,7 +225,18 @@ pub fn arguments(command: Node) -> Vec<Node> {
 /// those after it unknown.
 pub fn is_many(argument: Node, document: &Document) -> bool {
     let text = document.source(argument);
-    text.contains("$@")
+    let mut every = false;
+    syntax::walk(argument, |node, _| {
+        // `${@:2}` and `${!prefix@}`; `${#@}` is one number.
+        every |= node.kind() == "expansion"
+            && !document.source(node).starts_with("${#")
+            && syntax::children(node)
+                .iter()
+                .any(|part| matches!(document.source(*part), "@" | "*"));
+        true
+    });
+    every
+        || text.contains("$@")
         || text.contains("$*")
         || text.contains("[@]")
         || text.contains("[*]")

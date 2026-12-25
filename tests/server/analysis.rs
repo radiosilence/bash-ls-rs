@@ -194,6 +194,24 @@ fn a_value_that_depends_on_where_it_is_is_not_extracted() {
         "[[ a =~ «a» ]]\n",
         "local «x»=1\n",
         "cat <<E\n«$x»\nE\n",
+        // Expanded after something that changes it, or perhaps not at all.
+        "a=1 b=«\"$a/x\"»\n",
+        "echo \"${b:-«$(date)»}\"\n",
+        "echo $((i++)) «\"$i\"»\n",
+        "[[ -n $a && -n «$(date)» ]]\n",
+        // An assignment has a status of its own.
+        "#!/bin/bash\nset -eu\necho «\"$(false)\"»\n",
+        "echo «\"$(false)\"»\n",
+        "false; echo «\"failed\"» \"$?\"\n",
+        // Several arguments.
+        "echo «\"${@:1}\"»\n",
+        "echo «\"${@}\"»\n",
+        // Where quotes or variables mean something else.
+        "for i in {1..«3»}; do :; done\n",
+        "echo $((«1» + 2))\n",
+        "echo \"${x:«1»:2}\"\n",
+        "(( x > «3» ))\n",
+        "#!/bin/ksh\necho «a»\n",
     ] {
         assert!(!is_offered(marked, "Extract into variable"), "{marked}");
     }
@@ -218,6 +236,10 @@ fn commands_are_extracted_into_a_function() {
         extract("\n    echo a\n    «if true; then\n      echo b\n    fi»\n"),
         "\n    echo a\n    extracted() {\n      if true; then\n        echo b\n      fi\n    }\n\n    extracted\n"
     );
+    assert_eq!(
+        extract("f() {\n  «for a; do echo \"$a\"; done»\n}\nf 1 2\n"),
+        "extracted() {\n  for a; do echo \"$a\"; done\n}\n\nf() {\n  extracted \"$@\"\n}\nf 1 2\n"
+    );
     // Text over several lines keeps its layout.
     let changed = extract("if true; then\n  «cat <<E\n  hi\nE»\nfi\n");
     assert!(changed.contains("  hi\nE\n}"), "{changed}");
@@ -233,6 +255,8 @@ fn commands_that_need_their_place_are_not_extracted() {
         "«echo a\nec»ho b\n",
         "if «true»; then a; fi\n",
         "false\n«echo $?»\n",
+        "«false | true»\necho \"${PIPESTATUS[0]}\"\n",
+        "«. ./a.sh»\n",
     ] {
         assert!(!is_offered(marked, "Extract into function"), "{marked}");
     }
@@ -258,6 +282,10 @@ fn a_variable_set_once_is_inlined() {
         "«x=1\necho ${x:-2}\n",
         "export «x=1\necho $x\n",
         "«x=1\n",
+        "show() { echo $x; }\n«x=1\necho $x\nshow\n",
+        "show() { echo $x; }\nf() {\n  «local x=1\n  echo $x\n  show\n}\n",
+        "«x=1\ntrap 'echo $x' EXIT\necho $x\n",
+        "«PATH=/bin\necho $PATH\n",
     ] {
         assert!(!is_offered(marked, "Inline"), "{marked}");
     }
@@ -281,6 +309,10 @@ fn an_if_is_inverted() {
         "Invert"
     ));
     assert!(!is_offered("«if a && b; then c; else d; fi\n", "Invert"));
+    assert!(!is_offered(
+        "f() {\n  «if a; then b; else return; fi\n}\n",
+        "Invert"
+    ));
 }
 
 #[test]
@@ -293,8 +325,29 @@ fn older_ways_of_writing_are_replaced() {
         after("[ \"$1\" = «one ] && echo a\n", "Replace `[`"),
         "[[ \"$1\" = one ]] && echo a\n"
     );
-    assert!(!is_offered("[ a = «$x ]\n", "Replace `[`"));
-    assert!(!is_offered("[ a -a «b ]\n", "Replace `[`"));
+    for test in [
+        "[ a = «$x ]\n",
+        "[ a -a «b ]\n",
+        "[ -n «$x ]\n",
+        "[ -e «host[s] ]\n",
+        "[ \"$x\" -eq «0 ]\n",
+        "[ «-n ]\n",
+    ] {
+        assert!(!is_offered(test, "Replace `[`"), "{test}");
+    }
+    assert_eq!(
+        after("echo «`(echo a)`\n", "Replace backticks"),
+        "echo $( (echo a))\n"
+    );
+    assert!(!is_offered("#!/bin/ksh\nfunction «f { :; }\n", "Write as"));
+    assert!(!is_offered(
+        "f() {\n  «local x=$(echo \"$x\")\n}\n",
+        "Split"
+    ));
+    assert!(!is_offered(
+        "g() { echo $x; }\nf() {\n  «local x=$(g)\n}\n",
+        "Split"
+    ));
     assert!(!is_offered("#!/bin/sh\n[ a = «b ]\n", "Replace `[`"));
     assert_eq!(
         after("function «f {\n  echo a\n}\nf\n", "Write as"),
@@ -400,6 +453,39 @@ fn references_are_to_one_variable_and_not_to_its_name() {
 }
 
 #[test]
+fn references_include_what_is_above_the_declaration() {
+    let text = "main() {\n  helper\n}\nhelper() { :; }\nhelper\nmain\n";
+    let mut project = Project::new(&[("a.sh", text)]);
+    let all = ["1:2-1:8", "3:0-3:6", "4:0-4:6"];
+    for (line, character) in [(1, 3), (3, 3), (4, 3)] {
+        let found = project.at("textDocument/references", "a.sh", line, character);
+        assert_eq!(places(&found), all);
+    }
+    let items = project.at("textDocument/prepareCallHierarchy", "a.sh", 3, 3);
+    let callers = project
+        .client
+        .request("callHierarchy/incomingCalls", json!({ "item": items[0] }));
+    assert_eq!(callers.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_new_name_is_new_to_every_script_it_runs_with() {
+    let mut project = Project::new(&[
+        ("lib.sh", "extracted() { :; }\n"),
+        ("main.sh", ". ./lib.sh\necho a\n"),
+    ]);
+    let range =
+        json!({ "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 6 } });
+    let actions = project.ask(
+        "textDocument/codeAction",
+        "main.sh",
+        json!({ "range": range, "context": { "diagnostics": [] } }),
+    );
+    let text = actions.to_string();
+    assert!(text.contains("extracted2() {"), "{text}");
+}
+
+#[test]
 fn commands_are_coloured_by_what_they_run() {
     let text = "f() { :; }\nreadonly R=1\nf \"$1\" $R\nnot-a-command\nread -r é; echo \"é$é\"\n";
     let mut project = Project::new(&[("a.sh", text)]);
@@ -469,6 +555,99 @@ fn moving_a_script_changes_what_sources_it() {
     assert_eq!(edits[2]["newText"], "\"a b/b.sh\"");
 }
 
+/// What `text`, in the file `name`, becomes when `old` moves to `new`.
+fn after_move(files: &[(&str, &str)], name: &str, old: &str, new: &str) -> String {
+    let mut project = Project::new(files);
+    let moved = json!([{ "oldUri": project.uri(old), "newUri": project.uri(new) }]);
+    let edit = project
+        .client
+        .request("workspace/willRenameFiles", json!({ "files": moved }));
+    let text = files.iter().find(|file| file.0 == name).unwrap().1;
+    let edits = &edit["changes"][project.uri(name)];
+    if edits.is_null() {
+        return text.to_owned();
+    }
+    apply(text, edits)
+}
+
+#[test]
+fn a_path_is_changed_however_it_is_written() {
+    let sources = "here=$(cd \"$(dirname \"$0\")\" && pwd)\n. \"$here\"/lib/a.sh\n. $here/lib/a.sh\n. \"$(dirname \"$0\")\"/lib/a.sh\n# shellcheck source=lib/a.sh\n. \"$X\"\n";
+    assert_eq!(
+        after_move(
+            &[("main.sh", sources), ("lib/a.sh", "")],
+            "main.sh",
+            "lib/a.sh",
+            "tools/c.sh"
+        ),
+        sources.replace("lib/a.sh", "tools/c.sh")
+    );
+    // Its own folder moves with a script; what else a variable holds does not.
+    assert_eq!(
+        after_move(
+            &[("main.sh", sources), ("lib/a.sh", "")],
+            "main.sh",
+            "main.sh",
+            "bin/main.sh"
+        ),
+        sources
+            .replace("/lib/a.sh", "/../lib/a.sh")
+            .replace("=lib/a.sh", "=../lib/a.sh")
+    );
+    let root = "ROOT=$(git rev-parse --show-toplevel)\n. \"$ROOT/lib/a.sh\"\n";
+    assert_eq!(
+        after_move(
+            &[("main.sh", root), ("lib/a.sh", "")],
+            "main.sh",
+            "main.sh",
+            "bin/main.sh"
+        ),
+        root
+    );
+    // A name without a slash would be looked for on the `PATH`.
+    assert_eq!(
+        after_move(
+            &[("main.sh", ". lib/a.sh\n"), ("lib/a.sh", "")],
+            "main.sh",
+            "lib/a.sh",
+            "a.sh"
+        ),
+        ". ./a.sh\n"
+    );
+    assert_eq!(
+        after_move(
+            &[
+                ("t/x.bats", "load helper\nload ./helper\n"),
+                ("t/helper.bash", "")
+            ],
+            "t/x.bats",
+            "t/helper.bash",
+            "t/lib/help.bash"
+        ),
+        "load lib/help\nload ./lib/help\n"
+    );
+}
+
+#[test]
+fn a_source_is_found_again_once_its_file_has_moved() {
+    let mut project = Project::new(&[("main.sh", ". ./tools/c.sh\n"), ("lib/a.sh", "")]);
+    let links = project.ask("textDocument/documentLink", "main.sh", json!({}));
+    assert!(places(&links).is_empty(), "{links}");
+    let path = |name: &str| project.folder.path().join(name);
+    std::fs::create_dir(path("tools")).unwrap();
+    std::fs::rename(path("lib/a.sh"), path("tools/c.sh")).unwrap();
+    let changes = json!([
+        { "uri": project.uri("lib/a.sh"), "type": 3 },
+        { "uri": project.uri("tools/c.sh"), "type": 1 },
+    ]);
+    project.client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": changes }),
+    );
+    let links = project.ask("textDocument/documentLink", "main.sh", json!({}));
+    assert_eq!(links[0]["target"], project.uri("tools/c.sh"));
+}
+
 #[test]
 fn a_script_changed_elsewhere_is_read_again() {
     let mut project = library();
@@ -512,4 +691,16 @@ fn formatting_a_selection_leaves_the_rest() {
         "{changed}"
     );
     assert_ne!(changed, text);
+
+    // Joined and split lines make sense only together.
+    let text = "if a\nthen\nb; c\nfi\n";
+    let mut project = Project::new(&[("a.sh", text)]);
+    let range =
+        json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } });
+    let edits = project.ask(
+        "textDocument/rangeFormatting",
+        "a.sh",
+        json!({ "range": range, "options": { "tabSize": 2, "insertSpaces": true } }),
+    );
+    assert_eq!(apply(text, &edits), text);
 }

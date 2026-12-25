@@ -113,6 +113,27 @@ impl Workspace {
         }
     }
 
+    /// Looks again for what each script sources, after files came or went. Returns the scripts for
+    /// which that changed.
+    pub fn resolve(&mut self) -> Vec<Url> {
+        let mut changed = Vec::new();
+        for (uri, script) in &mut self.scripts {
+            let sources = sourcing::find(&script.document, uri, self.root.as_deref());
+            let same = sources
+                .iter()
+                .map(|source| &source.target)
+                .eq(script.sources.iter().map(|source| &source.target));
+            if !same {
+                script.sources = sources;
+                changed.push(uri.clone());
+            }
+        }
+        for uri in &changed {
+            self.load_sources(uri);
+        }
+        changed
+    }
+
     /// Goes back to the file on disk once the editor closes it.
     pub fn close(&mut self, uri: &Url) {
         match read(uri) {
@@ -274,7 +295,7 @@ impl Workspace {
     /// Every place to edit to rename the target at `position`, by script. A name that nothing
     /// declares is only that script's.
     pub fn uses(&self, uri: &Url, position: Position, target: &Target) -> Vec<(Url, Vec<Range>)> {
-        self.declared_uses(uri, position, target)
+        self.declared_uses(uri, position, target, false)
             .or_else(|| {
                 let document = self.document(uri)?;
                 let spans = rename::uses(document, &target.name, target.kind, None, None);
@@ -292,7 +313,7 @@ impl Workspace {
         };
         let point = document.point(position);
         let declared = rename::target(document, point)
-            .and_then(|target| self.declared_uses(uri, position, &target));
+            .and_then(|target| self.declared_uses(uri, position, &target, true));
         match declared {
             Some(uses) => uses
                 .into_iter()
@@ -309,11 +330,14 @@ impl Workspace {
     }
 
     /// The uses of the declaration the target at `position` has; none if nothing declares it.
+    /// With `above`, a global's include those written above it, which a function can hold and run
+    /// later. Renaming leaves them, as bash-language-server does.
     fn declared_uses(
         &self,
         uri: &Url,
         position: Position,
         target: &Target,
+        above: bool,
     ) -> Option<Vec<(Url, Vec<Range>)>> {
         let document = self.document(uri)?;
         let point = document.point(position);
@@ -341,17 +365,21 @@ impl Workspace {
 
         // A sourced script runs before what follows it, so the declaration furthest up the chain
         // of sources is the original.
-        let (declaring, start) = self.declaration_order(uri).into_iter().find_map(|script| {
-            let document = self.document(&script)?;
-            let search = Search {
-                from: (script == *uri).then_some(point),
-                ..search
-            };
-            let declaration = rename::global_declaration(document, &search)?;
-            Some((script, document.name_span(declaration).start))
-        })?;
+        let find = |below: bool| {
+            self.declaration_order(uri).into_iter().find_map(|script| {
+                let document = self.document(&script)?;
+                let search = Search {
+                    from: (script == *uri && !below).then_some(point),
+                    ..search
+                };
+                let declaration = rename::global_declaration(document, &search)?;
+                Some((script, document.name_span(declaration).start))
+            })
+        };
+        let (declaring, start) = find(false).or_else(|| above.then(|| find(true)).flatten())?;
+        let start = (!above).then_some(start);
         Some(
-            std::iter::once(in_script(&declaring, Some(start), None))
+            std::iter::once(in_script(&declaring, start, None))
                 .chain(
                     self.linked_to(&declaring)
                         .iter()
@@ -383,6 +411,15 @@ impl Workspace {
             order.extend(self.scripts.keys().cloned());
         }
         order.into_iter().collect()
+    }
+
+    /// The scripts that can run in one process with `uri`, itself first.
+    pub fn related(&self, uri: &Url) -> Vec<Url> {
+        let mut related: indexmap::IndexSet<Url> = self.visible_from(uri).into_iter().collect();
+        for script in self.linked_to(uri) {
+            related.extend(self.visible_from(&script));
+        }
+        related.into_iter().collect()
     }
 
     /// The other scripts that see what `uri` declares.

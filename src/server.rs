@@ -423,12 +423,18 @@ impl Server {
             }
             "workspace/didChangeWatchedFiles" => {
                 let DidChangeWatchedFilesParams { changes } = serde_json::from_value(params)?;
-                let mut appeared = false;
+                let (mut appeared, mut moved) = (false, false);
                 for change in changes {
+                    moved |= change.typ != FileChangeType::CHANGED;
                     if self.workspace.get(&change.uri).is_some() {
                         self.workspace.refresh(&change.uri);
                     } else {
                         appeared |= change.typ == FileChangeType::CREATED;
+                    }
+                }
+                if moved {
+                    for uri in self.workspace.resolve() {
+                        self.check(&uri);
                     }
                 }
                 // Which files count as scripts is for the search to say.
@@ -738,8 +744,11 @@ impl Server {
                 let uri = &text_document.uri;
                 if let Some(document) = self.workspace.document(uri) {
                     let shell = shebang::shell(uri, document.text()).name;
-                    let is_bash = !matches!(shell.as_str(), "sh" | "dash");
-                    actions.extend(assists::assists(&self.workspace, uri, range, is_bash));
+                    // The others differ too much in what a word turns into and what is local.
+                    if matches!(shell.as_str(), "bash" | "sh" | "dash" | "ash" | "busybox") {
+                        let is_bash = shell == "bash";
+                        actions.extend(assists::assists(&self.workspace, uri, range, is_bash));
+                    }
                 }
                 if let Some(only) = &context.only {
                     actions.retain(|action| match action {

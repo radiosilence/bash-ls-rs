@@ -18,10 +18,10 @@ Medians on an M1 Pro.
 Everything bash-language-server does, and:
 
 - **Parameters.** It reads what a function takes from how the function uses `$1`, `$2` and `shift`. `local name=$1 greeting=${2:-hello}` makes `greet name [greeting]`, shown while you type a call and as hints on the calls there are.
-- **References to the thing, not its name.** A `local x` and a global `x` are two variables, in references and highlights as in renaming.
+- **References to the thing, not its name.** A `local x` and a global `x` are two variables, in references and highlights as in renaming. Uses above a global's declaration count, since a function can run after it.
 - **Call hierarchy**, across the scripts that source each other.
 - **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split `local x=$(…)`, and replace backticks, `[` or `function f`. Bash makes much depend on where a word is expanded, so each is offered only where the script is known to do the same after it.
-- **Moving files.** Renaming a script or its folder changes every `source` that finds it, and the paths in a sourced file open it.
+- **Moving files.** Renaming a script or its folder changes the `source` lines and `# shellcheck source=` directives that find it, and the path in each opens the file.
 - **Semantic tokens** that tell functions, builtins and programs apart. A command that nothing runs has none.
 - **Folding, growing the selection by syntax, a nested outline, and formatting a selection.**
 
