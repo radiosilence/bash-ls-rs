@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+#MISE description="Record the answers tests/server/reference.rs compares with, from a build of bash-language-server"
+#USAGE arg "<cli>" help="its server/out/cli.js"
+#
+# Takes about a minute. Review the change to tests/reference/ as code: it is what the server is
+# held to.
+set -euo pipefail
+cli=${usage_cli:-${1:?usage: mise run reference:record path/to/server/out/cli.js}}
+BASH_LSP_RECORD=1 BASH_LSP_SERVER="node $cli start" cargo test --release --locked --test server reference::

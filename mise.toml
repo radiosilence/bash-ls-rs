@@ -1,0 +1,16 @@
+[tools]
+rust = { version = "latest", components = "rustfmt,clippy" }
+hk = "2.18.0"
+actionlint = "1.7.12"
+# The tests compare with findings recorded from this version.
+shellcheck = "0.11.0"
+shfmt = "3.15.0"
+
+[settings]
+# Including tasks from a git source is experimental in mise.
+experimental = true
+
+# Tasks shared by radiosilence's repositories, from repo-tools' main; this
+# repository's own come after, so one of the same name wins.
+[task_config]
+includes = ["git::https://github.com/radiosilence/repo-tools.git//tasks?ref=main", "mise-tasks"]

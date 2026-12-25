@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      patch-and-minor:
+        update-types: ["minor", "patch"]
+    ignore:
+      # The last version whose URIs are `url::Url`, which converts to and from
+      # file paths; later ones have a type of their own that does not.
+      - dependency-name: lsp-types
+
+  # Every action here is SHA-pinned, which is correct and also means they never
+  # update themselves.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly

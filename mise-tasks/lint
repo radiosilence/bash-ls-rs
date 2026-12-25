@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="Formatting, clippy with warnings as errors, the changelog's fragments and the workflows"
+set -euo pipefail
+cargo fmt -- --check
+cargo clippy --all-targets --locked -- -D warnings
+mise run changelog --lint
+actionlint

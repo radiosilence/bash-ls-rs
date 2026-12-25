@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+#MISE description="Everything CI checks short of the audit and the release builds"
+#MISE depends=["test", "lint"]
