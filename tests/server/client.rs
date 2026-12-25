@@ -22,10 +22,10 @@ pub struct Client {
     versions: HashMap<String, i64>,
 }
 
-/// The server under test: this crate's, or the one `BASH_LSP_SERVER` names.
+/// The server under test: this crate's, or the one `BASH_LS_RS_SERVER` names.
 pub fn server() -> Command {
-    let command = std::env::var("BASH_LSP_SERVER")
-        .unwrap_or_else(|_| concat!(env!("CARGO_BIN_EXE_bash-lsp"), " start").into());
+    let command = std::env::var("BASH_LS_RS_SERVER")
+        .unwrap_or_else(|_| concat!(env!("CARGO_BIN_EXE_bash-ls-rs"), " start").into());
     let mut words = command.split(' ');
     let mut command = Command::new(words.next().expect("splitting gives at least one word"));
     command.args(words);

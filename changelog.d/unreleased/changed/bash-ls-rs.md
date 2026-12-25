@@ -1,0 +1,1 @@
+- **bash-lsp is now bash-ls-rs.** The program, the crate, the Homebrew formula and the release archives all have the new name, so an editor starts it with `bash-ls-rs start`. The old name was also that of the GitHub organisation behind bash-language-server.

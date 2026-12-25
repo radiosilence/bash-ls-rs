@@ -1,4 +1,4 @@
-# bash-lsp
+# bash-ls-rs
 
 A language server for bash: completion, hover, navigation, renaming, [ShellCheck](https://www.shellcheck.net) diagnostics and fixes, and formatting with [shfmt](https://github.com/mvdan/sh). It is a port of [bash-language-server](https://github.com/bash-lsp/bash-language-server) to Rust, takes the same settings and gives the same answers.
 
@@ -6,7 +6,7 @@ A language server for bash: completion, hover, navigation, renaming, [ShellCheck
 
 bash-language-server waits half a second after each edit before it runs ShellCheck, and needs Node. This one starts ShellCheck at once, stops the run that an edit has made out of date, and is one binary.
 
-| From an edit to its warnings | bash-language-server | bash-lsp | ShellCheck alone |
+| From an edit to its warnings | bash-language-server | bash-ls-rs | ShellCheck alone |
 | --- | --- | --- | --- |
 | 8 lines | 526 ms | 24 ms | 23 ms |
 | 276 lines | 655 ms | 129 ms | 117 ms |
@@ -16,10 +16,10 @@ Medians on an M1 Pro.
 ## Installing
 
 ```sh
-cargo install --locked --git https://github.com/radiosilence/bash-lsp
+cargo install --locked --git https://github.com/radiosilence/bash-ls-rs
 ```
 
-Diagnostics need `shellcheck` on the `PATH` and formatting needs `shfmt`; the rest works without them. An editor starts the server with `bash-lsp start`, as it would `bash-language-server start`.
+Diagnostics need `shellcheck` on the `PATH` and formatting needs `shfmt`; the rest works without them. An editor starts the server with `bash-ls-rs start`, as it would `bash-language-server start`.
 
 It is for bash and POSIX sh. A zsh script is read as bash, which gets much of it right, and ShellCheck does not support it.
 

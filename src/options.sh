@@ -2,7 +2,7 @@
 
 # Leave the workspace first, for an empty folder, so that a relative PATH entry or a project's
 # configuration changes nothing.
-folder="$(mktemp -d "${TMPDIR:-/tmp}/bash-lsp.XXXXXXXXXX")" || exit 1
+folder="$(mktemp -d "${TMPDIR:-/tmp}/bash-ls-rs.XXXXXXXXXX")" || exit 1
 trap 'rm -rf -- "$folder"' EXIT
 cd -- "$folder" || exit 1
 

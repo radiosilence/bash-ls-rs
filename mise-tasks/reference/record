@@ -6,4 +6,4 @@
 # held to.
 set -euo pipefail
 cli=${usage_cli:-${1:?usage: mise run reference:record path/to/server/out/cli.js}}
-BASH_LSP_RECORD=1 BASH_LSP_SERVER="node $cli start" cargo test --release --locked --test server reference::
+BASH_LS_RS_RECORD=1 BASH_LS_RS_SERVER="node $cli start" cargo test --release --locked --test server reference::

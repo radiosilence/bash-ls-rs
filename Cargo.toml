@@ -1,10 +1,10 @@
 [package]
-name = "bash-lsp"
+name = "bash-ls-rs"
 version = "0.1.0"
 edition = "2024"
 description = "A language server for bash: completion, navigation, renaming, ShellCheck and shfmt in one binary"
 license = "MIT"
-repository = "https://github.com/radiosilence/bash-lsp"
+repository = "https://github.com/radiosilence/bash-ls-rs"
 keywords = ["bash", "language-server", "lsp", "shell", "shellcheck"]
 categories = ["development-tools"]
 # The tests hold megabytes of recorded answers.

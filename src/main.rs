@@ -1,4 +1,4 @@
-//! bash-lsp, a language server for bash.
+//! bash-ls-rs, a language server for bash.
 
 mod completion;
 mod config;
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
     match served.and_then(|()| Ok(threads.join()?)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("bash-lsp: {error:#}");
+            eprintln!("bash-ls-rs: {error:#}");
             ExitCode::FAILURE
         }
     }
