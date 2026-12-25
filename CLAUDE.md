@@ -12,7 +12,7 @@ Every change is a squash-merged pull request with signed commits. `main` is merg
 
 ## Releasing
 
-`mise run release patch|minor|major|X.Y.Z`, or the **Release** workflow, opens a `release-vX.Y.Z` pull request that sets the version and cuts the changelog. Merging it releases: CI builds six platforms, signs and notarises the macOS ones, publishes the crate, then the GitHub release with checksums and provenance, and updates the formula in `radiosilence/homebrew-tap`. A release that failed part way is retried by re-running its failed jobs, or by running **CI/CD** on `main`, which releases whatever version is not out.
+`mise run release patch|minor|major|X.Y.Z`, or the **Release** workflow, opens a `release-vX.Y.Z` pull request that sets the version and cuts the changelog. Merging it releases: CI builds six platforms, signs and notarises the macOS ones, publishes the crate, then the GitHub release with checksums and provenance, and updates the formula in `radiosilence/homebrew-tap`. A release that failed part way is retried by re-running its failed jobs, or by running **CI/CD** on `main`, which releases whatever version is not out. Once the crate is on crates.io only the first works, unless `main` has not moved: a version's crate and archives must come from one commit, and the release fails otherwise.
 
 crates.io takes the crate by trusted publishing: it trusts `ci-cd.yml` in this repository, so no registry token is kept. That is configured in the crate's settings on crates.io, which exist only once a version has been published by hand.
 
