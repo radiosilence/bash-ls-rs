@@ -5,7 +5,10 @@ edition = "2024"
 description = "A language server for bash: completion, navigation, renaming, ShellCheck and shfmt in one binary"
 license = "MIT"
 repository = "https://github.com/radiosilence/bash-lsp"
-publish = false
+keywords = ["bash", "language-server", "lsp", "shell", "shellcheck"]
+categories = ["development-tools"]
+# The tests hold megabytes of recorded answers.
+include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [dependencies]
 anyhow = "1"

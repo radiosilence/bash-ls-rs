@@ -1,0 +1,1 @@
+- **Releases publish to crates.io.** CI signs in with its own GitHub identity through crates.io's trusted publishing, so no registry token is stored.
