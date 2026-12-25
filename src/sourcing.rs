@@ -36,18 +36,46 @@ pub fn argument<'d>(document: &'d Document, source: &Source) -> Option<Node<'d>>
         .named_child(1)
 }
 
-/// The path to write in a source command so that it still finds its script, after the script
-/// that has the command moves from one of `folder` to the other and the one it sources goes to
-/// `target`. None if it needs no change, or if what it is relative to is not known.
+/// How a script moves: the folder it leaves, the one it goes to, and whether another sources it,
+/// which makes `$0` that other one.
+pub struct Move<'p> {
+    pub from: &'p Path,
+    pub to: &'p Path,
+    pub is_sourced: bool,
+}
+
+/// The edits to a source command, and to a directive above it, that keep them finding their
+/// script once it is at `target`. A path is left out if it needs no change, or if what it is
+/// relative to is not known.
 pub fn moved(
     document: &Document,
     source: &Source,
-    folder: (&Path, &Path),
+    script: &Move,
+    root: Option<&Path>,
+    target: &Path,
+) -> Vec<(Span, String)> {
+    let directive = source.directive.clone().map(|bytes| Written {
+        bytes,
+        folder: Folder::None,
+        in_quotes: false,
+        in_comment: true,
+    });
+    directive
+        .into_iter()
+        .chain(written(document, source, script.is_sourced))
+        .filter_map(|written| rewritten(document, source, written, script, root, target))
+        .collect()
+}
+
+fn rewritten(
+    document: &Document,
+    source: &Source,
+    written: Written,
+    script: &Move,
     root: Option<&Path>,
     target: &Path,
 ) -> Option<(Span, String)> {
     let was = source.target.as_ref().ok()?.to_file_path().ok()?;
-    let written = written(document, source)?;
     let path = &document.text()[written.bytes.clone()];
     let argument = argument(document, source)?;
     let is_load = functions::command_name(argument.parent()?)
@@ -65,23 +93,24 @@ pub fn moved(
         _ => (false, target.to_owned()),
     };
     let finds = |base: &Path, path: &str| {
-        let found = normal(&base.join(path));
+        let found = normal(&base.join(untilde(path)));
         found == was || (is_short && shortened(&was).as_ref() == Some(&found))
     };
     let new = if written.folder == Folder::None && path.starts_with(['/', '~']) {
-        if was == target {
+        // Below a directive, a path may be of something else.
+        if was == target || !finds(Path::new(""), path) {
             return None;
         }
         new.to_str()?.to_owned()
     } else {
         let path = path.trim_start_matches('/');
-        let in_folder = finds(folder.0, path);
+        let in_folder = finds(script.from, path);
         let in_root = root.filter(|root| finds(root, path));
         // Whichever folder makes the path work now is the one it is relative to.
         let base = match written.folder {
-            Folder::None | Folder::Own if in_folder => folder.1,
+            Folder::None | Folder::Own if in_folder => script.to,
             // What an expansion holds is not known, except that moving this script leaves it alone.
-            Folder::Unknown if in_folder && folder.0 == folder.1 => folder.0,
+            Folder::Unknown if in_folder && script.from == script.to => script.from,
             _ => in_root?,
         };
         let relative = crate::completion::relative_path(base, &new);
@@ -139,15 +168,7 @@ enum Folder {
     Unknown,
 }
 
-fn written(document: &Document, source: &Source) -> Option<Written> {
-    if let Some(bytes) = source.directive.clone() {
-        return Some(Written {
-            bytes,
-            folder: Folder::None,
-            in_quotes: false,
-            in_comment: true,
-        });
-    }
+fn written(document: &Document, source: &Source, is_sourced: bool) -> Option<Written> {
     let argument = argument(document, source)?;
     let whole = argument.byte_range();
     let first = if argument.kind() == "concatenation" {
@@ -174,7 +195,7 @@ fn written(document: &Document, source: &Source) -> Option<Written> {
     } else {
         first
     };
-    let folder = if is_own_folder(expansion, document) {
+    let folder = if is_own_folder(expansion, document, is_sourced) {
         Folder::Own
     } else {
         Folder::Unknown
@@ -200,11 +221,10 @@ fn written(document: &Document, source: &Source) -> Option<Written> {
 
 /// Whether an expansion is worked out from where its script is, or is a variable only ever set to
 /// that.
-fn is_own_folder(expansion: Node, document: &Document) -> bool {
+fn is_own_folder(expansion: Node, document: &Document, is_sourced: bool) -> bool {
     let says_so = |text: &str| {
-        ["$0", "${0", "BASH_SOURCE"]
-            .iter()
-            .any(|name| text.contains(name))
+        (text.contains("BASH_SOURCE")
+            || (!is_sourced && (text.contains("$0") || text.contains("${0"))))
             && !text.contains("..")
     };
     if says_so(document.source(expansion)) {

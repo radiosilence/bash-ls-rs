@@ -106,7 +106,10 @@ impl Workspace {
             return;
         }
         match read(uri) {
-            Some(document) => self.insert(uri.clone(), document, origin),
+            Some(document) => {
+                self.insert(uri.clone(), document, origin);
+                self.load_sources(uri);
+            }
             None => {
                 self.scripts.shift_remove(uri);
             }
@@ -378,13 +381,30 @@ impl Workspace {
         };
         let (declaring, start) = find(false).or_else(|| above.then(|| find(true)).flatten())?;
         let start = (!above).then_some(start);
+        // What the declaring script sources sees the name too, unless it has its own.
+        let sourced = if above {
+            self.reachable(&declaring)
+        } else {
+            Vec::new()
+        };
+        let sourced = sourced.into_iter().filter(|uri| {
+            let search = Search {
+                from: None,
+                ..search
+            };
+            *uri != declaring
+                && self
+                    .document(uri)
+                    .is_some_and(|document| rename::global_declaration(document, &search).is_none())
+        });
+        let others: indexmap::IndexSet<Url> = self
+            .linked_to(&declaring)
+            .into_iter()
+            .chain(sourced)
+            .collect();
         Some(
             std::iter::once(in_script(&declaring, start, None))
-                .chain(
-                    self.linked_to(&declaring)
-                        .iter()
-                        .map(|uri| in_script(uri, None, None)),
-                )
+                .chain(others.iter().map(|uri| in_script(uri, None, None)))
                 .flatten()
                 .collect(),
         )

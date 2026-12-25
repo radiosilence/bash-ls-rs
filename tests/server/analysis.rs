@@ -171,6 +171,10 @@ fn a_value_is_extracted_into_a_variable() {
         extract("f() {\n  echo \"it is «$(echo 1  2)»x\"\n}\nf\n"),
         "f() {\n  local value=\"$(echo 1  2)\"\n  echo \"it is ${value}x\"\n}\nf\n"
     );
+    assert_eq!(
+        extract("echo pre«\"a  b\"»post\n"),
+        "value=\"a  b\"\necho pre\"${value}\"post\n"
+    );
     // What was split still is.
     assert_eq!(
         extract("x='a  b'\necho «$x»\n"),
@@ -203,6 +207,9 @@ fn a_value_that_depends_on_where_it_is_is_not_extracted() {
         "#!/bin/bash\nset -eu\necho «\"$(false)\"»\n",
         "echo «\"$(false)\"»\n",
         "false; echo «\"failed\"» \"$?\"\n",
+        "f() {\n  x=«$(false)»\n}\n",
+        "f() {\n  echo «\"$(cat a)\"» &\n}\n",
+        "die() { echo $?; }\nfalse\ndie «\"no\"»\n",
         // Several arguments.
         "echo «\"${@:1}\"»\n",
         "echo «\"${@}\"»\n",
@@ -257,6 +264,8 @@ fn commands_that_need_their_place_are_not_extracted() {
         "false\n«echo $?»\n",
         "«false | true»\necho \"${PIPESTATUS[0]}\"\n",
         "«. ./a.sh»\n",
+        "trap 'echo err' ERR\n«false»\n",
+        "f() {\n  local x=1\n  «unset x»\n}\n",
     ] {
         assert!(!is_offered(marked, "Extract into function"), "{marked}");
     }
@@ -286,6 +295,10 @@ fn a_variable_set_once_is_inlined() {
         "show() { echo $x; }\nf() {\n  «local x=1\n  echo $x\n  show\n}\n",
         "«x=1\ntrap 'echo $x' EXIT\necho $x\n",
         "«PATH=/bin\necho $PATH\n",
+        "IFS=,\n«list=a,b\necho $list\n",
+        "«n=2\necho $n>a\n",
+        "«v=1\necho {$v..3}\n",
+        "«v=time\n$v echo\n",
     ] {
         assert!(!is_offered(marked, "Inline"), "{marked}");
     }
@@ -311,6 +324,10 @@ fn an_if_is_inverted() {
     assert!(!is_offered("«if a && b; then c; else d; fi\n", "Invert"));
     assert!(!is_offered(
         "f() {\n  «if a; then b; else return; fi\n}\n",
+        "Invert"
+    ));
+    assert!(!is_offered(
+        "die() { exit $?; }\n«if a; then b; else die; fi\n",
         "Invert"
     ));
 }
@@ -339,6 +356,10 @@ fn older_ways_of_writing_are_replaced() {
         after("echo «`(echo a)`\n", "Replace backticks"),
         "echo $( (echo a))\n"
     );
+    assert!(!is_offered(
+        "echo «`case a in a) echo q;; esac`\n",
+        "Replace backticks"
+    ));
     assert!(!is_offered("#!/bin/ksh\nfunction «f { :; }\n", "Write as"));
     assert!(!is_offered(
         "f() {\n  «local x=$(echo \"$x\")\n}\n",
@@ -461,6 +482,12 @@ fn references_include_what_is_above_the_declaration() {
         let found = project.at("textDocument/references", "a.sh", line, character);
         assert_eq!(places(&found), all);
     }
+    let mut sourcing = Project::new(&[
+        ("main.sh", "log() { :; }\n. ./lib.sh\n"),
+        ("lib.sh", "log hi\n"),
+    ]);
+    let found = sourcing.at("textDocument/references", "main.sh", 0, 1);
+    assert_eq!(places(&found), ["0:0-0:3", "0:0-0:3"]);
     let items = project.at("textDocument/prepareCallHierarchy", "a.sh", 3, 3);
     let callers = project
         .client
@@ -604,6 +631,27 @@ fn a_path_is_changed_however_it_is_written() {
         ),
         root
     );
+    let both = "# shellcheck source=lib/a.sh\n. ./lib/a.sh\n";
+    assert_eq!(
+        after_move(
+            &[("main.sh", both), ("lib/a.sh", "")],
+            "main.sh",
+            "lib/a.sh",
+            "tools/c.sh"
+        ),
+        both.replace("lib/a.sh", "tools/c.sh")
+    );
+    // In a sourced script `$0` is the one that sources it.
+    let sourced = ". \"$(dirname \"$0\")/b.sh\"\n";
+    assert_eq!(
+        after_move(
+            &[("main.sh", ". ./a.sh\n"), ("a.sh", sourced), ("b.sh", "")],
+            "a.sh",
+            "a.sh",
+            "lib/a.sh"
+        ),
+        sourced
+    );
     // A name without a slash would be looked for on the `PATH`.
     assert_eq!(
         after_move(
@@ -658,15 +706,20 @@ fn a_script_changed_elsewhere_is_read_again() {
     );
     std::fs::write(
         project.folder.path().join("lib/a.sh"),
-        "\n\ngreet() { :; }\n",
+        "\n\ngreet() { :; }\n. ./new.sh\n",
     )
     .unwrap();
+    std::fs::write(project.folder.path().join("lib/new.sh"), "more() { :; }\n").unwrap();
     project.client.notify(
         "workspace/didChangeWatchedFiles",
         json!({ "changes": [{ "uri": library, "type": 2 }] }),
     );
     let found = project.at("textDocument/definition", "main.sh", 2, 3);
     assert_eq!(places(&found), ["2:0-2:14"]);
+    let symbols = project
+        .client
+        .request("workspace/symbol", json!({ "query": "more" }));
+    assert_eq!(symbols[0]["name"], "more");
 }
 
 #[test]
@@ -703,4 +756,16 @@ fn formatting_a_selection_leaves_the_rest() {
         json!({ "range": range, "options": { "tabSize": 2, "insertSpaces": true } }),
     );
     assert_eq!(apply(text, &edits), text);
+
+    // A lone carriage return does not end a line.
+    let text = "printf 'a\rb'\necho   d\n";
+    let mut project = Project::new(&[("a.sh", text)]);
+    let range =
+        json!({ "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 4 } });
+    let edits = project.ask(
+        "textDocument/rangeFormatting",
+        "a.sh",
+        json!({ "range": range, "options": { "tabSize": 2, "insertSpaces": true } }),
+    );
+    assert_eq!(edits[0]["newText"], "echo d\n");
 }

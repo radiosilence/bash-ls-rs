@@ -166,6 +166,35 @@ fn reads_status(node: Node, document: &Document) -> bool {
     reads
 }
 
+/// Whether `node` calls a function while some function in the scripts it runs with reads the
+/// status it is called with, or may.
+fn calls_reader(workspace: &Workspace, uri: &Url, document: &Document, node: Node) -> bool {
+    let functions = functions::Functions::of(workspace, uri);
+    let calls = syntax::descendants(node, &["command"], node.start_position())
+        .into_iter()
+        .filter_map(functions::command_name)
+        .any(|name| functions.has(document.source(name)));
+    calls
+        && workspace
+            .related(uri)
+            .iter()
+            .filter_map(|uri| workspace.document(uri))
+            .any(|document| {
+                syntax::descendants(document.root(), &["function_definition"], Point::default())
+                    .into_iter()
+                    .any(|function| reads_status(function, document))
+            })
+}
+
+/// Whether any script that runs with this one says one of `names`, outside its comments.
+fn mentions(workspace: &Workspace, uri: &Url, names: &[&str]) -> bool {
+    workspace
+        .related(uri)
+        .iter()
+        .filter_map(|uri| workspace.document(uri))
+        .any(|document| names.iter().any(|name| count(document, name) > 0))
+}
+
 /// Whether a failing command might end the script, or run a trap, where it is on its own. Without
 /// a `#!` line the script may be part of another file, whose runner decides that.
 fn may_stop(workspace: &Workspace, uri: &Url, document: &Document) -> bool {
@@ -297,6 +326,7 @@ fn extract_variable(
         });
     if is_special
         || reads_status(statement, document)
+        || calls_reader(workspace, uri, document, statement)
         || (expands && (!first || follows_a_change(node, statement, document)))
     {
         return None;
@@ -304,7 +334,15 @@ fn extract_variable(
     // `local` hides the status of what it is given; an assignment on its own has it.
     let runs =
         !syntax::descendants(node, &["command_substitution"], node.start_position()).is_empty();
-    if runs && !in_function(statement) && may_stop(workspace, uri, document) {
+    // `x=$(…)` has the status of what it runs, and what is before `&` is not waited for.
+    let is_needed = syntax::ancestors(node)
+        .take_while(|around| *around != statement)
+        .chain([statement])
+        .any(|around| around.kind() == "variable_assignment")
+        || statement
+            .next_sibling()
+            .is_some_and(|next| next.kind() == "&");
+    if runs && (is_needed || (!in_function(statement) && may_stop(workspace, uri, document))) {
         return None;
     }
     let name = fresh(workspace, uri, "value");
@@ -317,7 +355,9 @@ fn extract_variable(
         document.text()[node.end_byte()..]
             .starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
     };
-    let replacement = if parent.kind() == "concatenation" || (in_string && joined()) {
+    let replacement = if parent.kind() == "concatenation" && !is_bare {
+        format!("\"${{{name}}}\"")
+    } else if parent.kind() == "concatenation" || (in_string && joined()) {
         format!("${{{name}}}")
     } else if in_string || is_bare {
         format!("${name}")
@@ -438,6 +478,9 @@ fn extract_function(
         || parent.has_error()
         // A call leaves one status where a pipeline leaves several.
         || document.text().contains("PIPESTATUS")
+        // Functions do not have the traps for these.
+        || (mentions(workspace, uri, &["trap"])
+            && mentions(workspace, uri, &["ERR", "DEBUG", "RETURN"]))
     {
         return None;
     }
@@ -471,6 +514,8 @@ fn extract_function(
                         _ => {}
                     }
                 }
+                // Taking away a caller's local uncovers what it hid.
+                "unset_command" if in_function(*first) => safe = false,
                 "for_statement" if functions::is_over_arguments(node) => takes_arguments = true,
                 "variable_name" if text != "0" && text.parse::<usize>().is_ok() => {
                     takes_arguments = true
@@ -665,6 +710,31 @@ fn inline(workspace: &Workspace, uri: &Url, document: &Document, point: Point) -
     if replaced.is_empty() || !replaced.iter().all(follows) {
         return None;
     }
+    let splits = mentions(workspace, uri, &["IFS"]);
+    let changes = |node: &Node| {
+        let (before, after) = (
+            &document.text()[..node.start_byte()],
+            &document.text()[node.end_byte()..],
+        );
+        let is_quoted = syntax::ancestors(*node)
+            .take_while(|around| !is_statement(*around, around.parent().unwrap_or(*around)))
+            .any(|around| around.kind() == "string");
+        let word = syntax::ancestors(*node)
+            .take_while(|around| around.kind() == "concatenation")
+            .last()
+            .unwrap_or(*node);
+        // Unquoted, text is split by `IFS` only from a variable, and means more as it is written:
+        // a brace, a `~`, a descriptor before `>`, or a keyword.
+        !is_quoted
+            && (splits
+                || document.source(word).replace("${", "").contains('{')
+                || before.ends_with(['{', ',', '.', '~'])
+                || after.starts_with(['<', '>'])
+                || syntax::ancestor(*node, &["command_name"]).is_some())
+    };
+    if replaced.iter().any(changes) {
+        return None;
+    }
     let mut edits = vec![(statement_line(document, whole), String::new())];
     edits.extend(
         replaced
@@ -744,6 +814,10 @@ fn rewrites(
                 if text.starts_with('`')
                     && text.len() > 2
                     && !text.contains('\\')
+                    // Bash 3.2 ends `$(` at the first `)` that nothing opened.
+                    && !text.contains('#')
+                    && !text.contains("<<")
+                    && !words(text).any(|word| word == "case")
                     // The grammar can pair backticks wrongly, which shows as one pair in another.
                     && !text[1..text.len() - 1].contains('`')
                     && !syntax::ancestors(node).any(|around| {
@@ -782,7 +856,7 @@ fn rewrites(
             "declaration_command" => {
                 found.extend(split_declaration(workspace, uri, document, node));
             }
-            "if_statement" => found.extend(invert(document, node)),
+            "if_statement" => found.extend(invert(workspace, uri, document, node)),
             "function_definition" if is_bash => {
                 if let (Some(name), Some(body)) = (
                     node.child_by_field_name("name"),
@@ -915,7 +989,7 @@ fn split_declaration(
 }
 
 /// Swaps the two branches of an `if` with a single `else`.
-fn invert(document: &Document, node: Node) -> Option<Assist> {
+fn invert(workspace: &Workspace, uri: &Url, document: &Document, node: Node) -> Option<Assist> {
     let children = syntax::children(node);
     let place = |kind: &str| children.iter().position(|child| child.kind() == kind);
     let (then, other) = (place("then")?, place("else_clause")?);
@@ -934,7 +1008,7 @@ fn invert(document: &Document, node: Node) -> Option<Assist> {
         "command" | "test_command" => format!("! {source}"),
         _ => return None,
     };
-    let mut leaves = reads_status(node, document);
+    let mut leaves = reads_status(node, document) || calls_reader(workspace, uri, document, node);
     syntax::walk(node, |node, _| {
         // On its own, either gives back the status of the condition.
         leaves |= node.kind() == "command"

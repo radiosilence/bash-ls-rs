@@ -176,7 +176,7 @@ pub fn edits_within(text: &str, formatted: &str, range: Range) -> Vec<TextEdit> 
     let before: Vec<&str> = text.split_inclusive('\n').collect();
     let lines: Vec<&str> = formatted.split_inclusive('\n').collect();
     let line = |row: usize| Position::new(u32::try_from(row).unwrap_or(u32::MAX), 0);
-    TextDiff::from_lines(text, formatted)
+    TextDiff::from_slices(&before, &lines)
         .ops()
         .iter()
         .filter(|change| change.tag() != DiffTag::Equal)

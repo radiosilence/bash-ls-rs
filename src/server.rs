@@ -1078,24 +1078,27 @@ impl Server {
             let (Some(folder), Some(new_folder)) = (path.parent(), new_path.parent()) else {
                 continue;
             };
+            let moving = sourcing::Move {
+                from: folder,
+                to: new_folder,
+                is_sourced: self.workspace.scripts().any(|(other, script)| {
+                    other != uri
+                        && (script.sources.iter()).any(|source| source.target.as_ref() == Ok(uri))
+                }),
+            };
             let changed: Vec<TextEdit> = script
                 .sources
                 .iter()
                 .filter_map(|source| {
                     let target = source.target.as_ref().ok()?.to_file_path().ok()?;
                     let new_target = after(&target);
-                    if new_target == target && new_folder == folder {
-                        return None;
-                    }
-                    let (span, text) = sourcing::moved(
-                        &script.document,
-                        source,
-                        (folder, new_folder),
-                        self.workspace.root(),
-                        &new_target,
-                    )?;
-                    Some(TextEdit::new(script.document.range(span), text))
+                    (new_target != target || new_folder != folder).then_some((source, new_target))
                 })
+                .flat_map(|(source, target)| {
+                    let root = self.workspace.root();
+                    sourcing::moved(&script.document, source, &moving, root, &target)
+                })
+                .map(|(span, text)| TextEdit::new(script.document.range(span), text))
                 .collect();
             if !changed.is_empty() {
                 edits.insert(uri.clone(), changed);
