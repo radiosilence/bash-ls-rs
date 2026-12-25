@@ -1,0 +1,1 @@
+echo "$name"; readarray 'name'; echo "$name"

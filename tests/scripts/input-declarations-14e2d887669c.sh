@@ -1,0 +1,2 @@
+read -d
+echo $name

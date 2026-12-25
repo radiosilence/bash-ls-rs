@@ -1,0 +1,1 @@
+"/var/folders/l5/bg56t20x5sq4rv3svqh887380000gn/T/bash-lsp tools-RvqmB3/ls"

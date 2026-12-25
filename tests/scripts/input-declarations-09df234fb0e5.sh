@@ -1,0 +1,1 @@
+echo "$name"; mapfile "name"; echo "$name"

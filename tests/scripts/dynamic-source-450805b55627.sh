@@ -1,0 +1,1 @@
+source "prefix${PROJECT_DIR}/libs/lib.sh"

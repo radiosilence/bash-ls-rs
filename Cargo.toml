@@ -1,0 +1,42 @@
+[package]
+name = "bash-lsp"
+version = "0.0.0"
+edition = "2024"
+description = "A language server for bash: completion, navigation, renaming, ShellCheck and shfmt in one binary"
+license = "MIT"
+repository = "https://github.com/radiosilence/bash-lsp"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+# shfmt's settings in `.editorconfig`.
+ec4rs = "1.2"
+globset = { version = "0.4", default-features = false }
+# Documents keep the order they were read in, so answers that list several files are stable.
+indexmap = "2"
+lsp-server = "0.10"
+# The last version whose URIs are `url::Url`, which converts to and from file paths.
+lsp-types = "0.95"
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
+tree-sitter = "0.27"
+tree-sitter-bash = "0.25"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

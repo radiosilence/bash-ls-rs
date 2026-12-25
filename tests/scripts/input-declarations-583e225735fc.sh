@@ -1,0 +1,2 @@
+mapfile "$destination"
+echo $name

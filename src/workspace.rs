@@ -1,0 +1,376 @@
+//! Every script the server knows, and questions that cross from one to another.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use indexmap::IndexMap;
+use lsp_types::{Location, Position, Range, Url};
+use tree_sitter::Point;
+
+use crate::declarations::{self, Kind, Symbol};
+use crate::document::{Document, Span};
+use crate::rename::{self, Search, Target};
+use crate::sourcing::{self, Source};
+
+/// Why a script is known, which decides what may replace or drop it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Open in the editor, whose text wins over the disk's.
+    Editor,
+    /// Read because a known script sources it.
+    Sourced,
+    /// Found by looking through the workspace.
+    Found,
+}
+
+pub struct Script {
+    pub document: Document,
+    pub sources: Vec<Source>,
+    pub origin: Origin,
+}
+
+impl Script {
+    fn sourced(&self) -> impl Iterator<Item = &Url> {
+        self.sources
+            .iter()
+            .filter_map(|source| source.target.as_ref().ok())
+    }
+}
+
+pub struct Workspace {
+    root: Option<PathBuf>,
+    /// Whether every script sees every other's declarations, sourced or not.
+    pub share_symbols: bool,
+    scripts: IndexMap<Url, Script>,
+}
+
+impl Workspace {
+    pub fn new(root: Option<PathBuf>) -> Self {
+        Self {
+            root,
+            share_symbols: false,
+            scripts: IndexMap::new(),
+        }
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    pub fn get(&self, uri: &Url) -> Option<&Script> {
+        self.scripts.get(uri)
+    }
+
+    pub fn document(&self, uri: &Url) -> Option<&Document> {
+        self.scripts.get(uri).map(|script| &script.document)
+    }
+
+    pub fn insert(&mut self, uri: Url, document: Document, origin: Origin) {
+        let sources = sourcing::find(&document, &uri, self.root.as_deref());
+        self.scripts.insert(
+            uri,
+            Script {
+                document,
+                sources,
+                origin,
+            },
+        );
+    }
+
+    /// Adds a script found on disk, unless something better placed to know it already has.
+    pub fn insert_found(&mut self, uri: Url, document: Document) {
+        if self
+            .get(&uri)
+            .is_none_or(|script| script.origin == Origin::Found)
+        {
+            self.insert(uri, document, Origin::Found);
+        }
+    }
+
+    /// Goes back to the file on disk once the editor closes it.
+    pub fn close(&mut self, uri: &Url) {
+        match read(uri) {
+            Some(document) => self.insert(uri.clone(), document, Origin::Sourced),
+            None => {
+                self.scripts.shift_remove(uri);
+            }
+        }
+    }
+
+    /// Drops the scripts an earlier look through the workspace found and the latest did not.
+    pub fn keep_found(&mut self, found: &HashSet<Url>) {
+        let mut keep = found.clone();
+        for (uri, script) in &self.scripts {
+            if script.origin != Origin::Found {
+                keep.extend(self.reachable(uri));
+            }
+        }
+        self.scripts
+            .retain(|uri, script| script.origin != Origin::Found || keep.contains(uri));
+    }
+
+    /// Reads whatever `uri` sources, directly or not, that is not known yet.
+    pub fn load_sources(&mut self, uri: &Url) {
+        let mut unreadable = HashSet::new();
+        loop {
+            let missing: Vec<Url> = self
+                .reachable(uri)
+                .into_iter()
+                .filter(|uri| !self.scripts.contains_key(uri) && !unreadable.contains(uri))
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            for uri in missing {
+                match read(&uri) {
+                    Some(document) => self.insert(uri, document, Origin::Sourced),
+                    None => {
+                        tracing::warn!("cannot read {uri}, which a script sources");
+                        unreadable.insert(uri);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What `uri` sources, directly or not, in the order it is reached.
+    fn reachable(&self, uri: &Url) -> Vec<Url> {
+        fn follow(workspace: &Workspace, uri: &Url, seen: &mut indexmap::IndexSet<Url>) {
+            for sourced in workspace
+                .scripts
+                .get(uri)
+                .into_iter()
+                .flat_map(Script::sourced)
+            {
+                if seen.insert(sourced.clone()) {
+                    follow(workspace, sourced, seen);
+                }
+            }
+        }
+        let mut seen = indexmap::IndexSet::new();
+        follow(self, uri, &mut seen);
+        seen.into_iter().collect()
+    }
+
+    /// The scripts whose declarations `uri` sees, itself first.
+    fn visible_from(&self, uri: &Url) -> Vec<Url> {
+        let mut uris: indexmap::IndexSet<Url> = [uri.clone()].into();
+        uris.extend(self.reachable(uri));
+        if self.share_symbols {
+            uris.extend(self.scripts.keys().cloned());
+        }
+        uris.into_iter().collect()
+    }
+
+    /// Every declaration visible at `position`, those of other scripts included.
+    pub fn declarations(&self, uri: &Url, position: Position) -> Vec<(Url, Symbol)> {
+        let mut found = Vec::new();
+        for script in self.visible_from(uri) {
+            let Some(document) = self.document(&script) else {
+                continue;
+            };
+            let symbols = if script == *uri {
+                declarations::visible(document, document.point(position))
+            } else {
+                document.exports().to_vec()
+            };
+            found.extend(symbols.into_iter().map(|symbol| (script.clone(), symbol)));
+        }
+        found
+    }
+
+    /// What `word`, at `position`, was declared as.
+    pub fn declarations_of(&self, uri: &Url, position: Position, word: &str) -> Vec<(Url, Symbol)> {
+        let mut declarations = self.declarations(uri, position);
+        declarations.retain(|(_, symbol)| symbol.name == word);
+        declarations
+    }
+
+    /// Where to go from `position`: the file a source command names, or a declaration.
+    pub fn definition(&self, uri: &Url, position: Position) -> Vec<Location> {
+        let Some(script) = self.get(uri) else {
+            return Vec::new();
+        };
+        let point = script.document.point(position);
+        let Some(word) = word_at(&script.document, point) else {
+            return Vec::new();
+        };
+        let sourced = script
+            .sources
+            .iter()
+            .find(|source| source.span.touches(point));
+        if let Some(Ok(target)) = sourced.map(|source| &source.target) {
+            return vec![Location::new(target.clone(), Range::default())];
+        }
+        self.declarations_of(uri, position, &word)
+            .into_iter()
+            .filter_map(|(uri, symbol)| self.location(&uri, symbol.span))
+            .collect()
+    }
+
+    pub fn location(&self, uri: &Url, span: Span) -> Option<Location> {
+        Some(Location::new(uri.clone(), self.document(uri)?.range(span)))
+    }
+
+    /// Every use of `word` in every known script.
+    pub fn mentions(&self, word: &str) -> Vec<Location> {
+        self.scripts
+            .iter()
+            .flat_map(|(uri, script)| {
+                rename::mentions(&script.document, word)
+                    .into_iter()
+                    .map(|span| Location::new(uri.clone(), script.document.range(span)))
+            })
+            .collect()
+    }
+
+    /// Declarations whose name has the letters of `query` in order.
+    pub fn search(&self, query: &str) -> Vec<(Url, Symbol)> {
+        self.scripts
+            .iter()
+            .flat_map(|(uri, script)| {
+                script
+                    .document
+                    .exports()
+                    .iter()
+                    .map(move |symbol| (uri, symbol))
+            })
+            .filter(|(_, symbol)| {
+                let mut letters = symbol.name.chars();
+                query
+                    .chars()
+                    .all(|wanted| letters.any(|letter| letter == wanted))
+            })
+            .map(|(uri, symbol)| (uri.clone(), symbol.clone()))
+            .collect()
+    }
+
+    /// Every place to edit to rename the target at `position`, by script.
+    pub fn uses(&self, uri: &Url, position: Position, target: &Target) -> Vec<(Url, Vec<Range>)> {
+        let Some(document) = self.document(uri) else {
+            return Vec::new();
+        };
+        let point = document.point(position);
+        let in_script = |uri: &Url, start: Option<Point>, scope| {
+            let document = self.document(uri)?;
+            let spans = rename::uses(document, &target.name, target.kind, start, scope);
+            Some((
+                uri.clone(),
+                spans.into_iter().map(|span| document.range(span)).collect(),
+            ))
+        };
+        let search = Search {
+            name: &target.name,
+            kind: target.kind,
+            from: Some(point),
+        };
+        if let Some((declaration, scope)) = rename::local_declaration(document, &search, point) {
+            let start = document.name_span(declaration).start;
+            return in_script(uri, Some(start), Some(scope))
+                .into_iter()
+                .collect();
+        }
+
+        // A sourced script runs before what follows it, so the declaration furthest up the chain
+        // of sources is the original.
+        let declared = self.declaration_order(uri).into_iter().find_map(|script| {
+            let document = self.document(&script)?;
+            let search = Search {
+                from: (script == *uri).then_some(point),
+                ..search
+            };
+            let declaration = rename::global_declaration(document, &search)?;
+            Some((script, document.name_span(declaration).start))
+        });
+        let Some((declaring, start)) = declared else {
+            return in_script(uri, None, None).into_iter().collect();
+        };
+        std::iter::once(in_script(&declaring, Some(start), None))
+            .chain(
+                self.linked_to(&declaring)
+                    .iter()
+                    .map(|uri| in_script(uri, None, None)),
+            )
+            .flatten()
+            .collect()
+    }
+
+    /// The scripts whose declarations `uri` sees, those sourced deepest first and itself last.
+    fn declaration_order(&self, uri: &Url) -> Vec<Url> {
+        let mut order: indexmap::IndexSet<Url> = self.reachable(uri).into_iter().collect();
+        let mut at = 0;
+        while let Some(script) = order.get_index(at).cloned() {
+            for deeper in self.reachable(&script) {
+                // One already passed over is part of a cycle, whose order says nothing.
+                if order.get_index_of(&deeper).is_some_and(|later| later > at) {
+                    order.shift_remove(&deeper);
+                    order.insert(deeper);
+                }
+            }
+            at += 1;
+        }
+        order.shift_remove(uri);
+        let mut order: indexmap::IndexSet<Url> = order.into_iter().rev().collect();
+        order.insert(uri.clone());
+        if self.share_symbols {
+            order.extend(self.scripts.keys().cloned());
+        }
+        order.into_iter().collect()
+    }
+
+    /// The other scripts that see what `uri` declares.
+    fn linked_to(&self, uri: &Url) -> Vec<Url> {
+        self.scripts
+            .keys()
+            .filter(|other| {
+                *other != uri && (self.share_symbols || self.reachable(other).contains(uri))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// The word at `point`: a name `read` sets, or the text of the smallest piece of syntax there.
+pub fn word_at(document: &Document, point: Point) -> Option<String> {
+    let node = document.node_at(point)?;
+    if let Some(input) = rename::input_at(document, node, point) {
+        return Some(input.name.clone());
+    }
+    let word = document.source(node).trim();
+    (node.child_count() == 0 && !word.is_empty()).then(|| word.to_owned())
+}
+
+/// The name of the command around `point`.
+pub fn command_at(document: &Document, point: Point) -> Option<String> {
+    let node = document.node_at(point)?;
+    let command = std::iter::successors(Some(node), tree_sitter::Node::parent)
+        .find(|node| node.kind() == "command")?;
+    let name = command
+        .named_child(0)
+        .filter(|name| name.kind() == "command_name")?;
+    Some(document.source(name).trim().to_owned())
+}
+
+pub fn is_variable(document: &Document, point: Point) -> bool {
+    rename::target(document, point).is_some_and(|target| target.kind == Kind::Variable)
+}
+
+fn read(uri: &Url) -> Option<Document> {
+    let text = std::fs::read(uri.to_file_path().ok()?).ok()?;
+    Some(Document::new(String::from_utf8_lossy(&text).into_owned()))
+}
+
+/// The comment lines directly above `row`, without their `#`s.
+pub fn comment_above(document: &Document, row: usize) -> Option<String> {
+    let mut lines: Vec<&str> = (0..row)
+        .rev()
+        .map_while(|row| document.line(row)?.trim_start().strip_prefix('#'))
+        .map(|line| {
+            line.strip_prefix(char::is_whitespace)
+                .unwrap_or(line)
+                .trim_end()
+        })
+        .collect();
+    lines.reverse();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}

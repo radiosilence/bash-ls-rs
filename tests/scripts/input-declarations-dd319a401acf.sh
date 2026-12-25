@@ -1,0 +1,1 @@
+echo "$name"; read name; echo "$name"
