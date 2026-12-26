@@ -1,1 +1,1 @@
-- **The README starts with how to install the server and set up an editor.**
+- **The README has a quick start near the top.**
