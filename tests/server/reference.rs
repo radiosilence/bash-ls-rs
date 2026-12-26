@@ -213,6 +213,21 @@ fn without_places(answers: BTreeMap<String, Answers>) -> BTreeMap<String, Answer
         .collect()
 }
 
+fn has_every_edit(ours: &str, theirs: &str) -> bool {
+    let edits = |answer: &str| -> BTreeSet<String> {
+        // Taking out where names are declared leaves a stray quote at the end.
+        let answer: Value = serde_json::from_str(answer.trim_end_matches('"')).unwrap();
+        let changes = answer["changes"].as_object().cloned().unwrap_or_default();
+        (changes.iter())
+            .flat_map(|(script, edits)| {
+                let edits = edits.as_array().unwrap().iter();
+                edits.map(move |edit| format!("{script} {edit}"))
+            })
+            .collect()
+    };
+    edits(ours).is_superset(&edits(theirs))
+}
+
 fn check(name: &str, answers: &BTreeMap<String, Answers>) {
     let path = folder("reference").join(name).with_extension("json");
     if std::env::var_os("BASH_LS_RS_RECORD").is_some() {
@@ -240,6 +255,13 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
             continue;
         }
         let (script, method, at) = place;
+        // Renaming also reaches uses above the declaration that run later, and sourced scripts.
+        if *method == "textDocument/rename"
+            && let (Some(theirs), Some(ours)) = (theirs, ours)
+            && has_every_edit(ours, theirs)
+        {
+            continue;
+        }
         if let Some(known) = DIFFERENCES
             .iter()
             .find(|known| (known.0, known.1, known.2) == (script, method, at))

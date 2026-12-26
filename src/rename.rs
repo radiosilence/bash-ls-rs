@@ -342,6 +342,19 @@ pub fn uses(
     spans
 }
 
+/// Whether what is at `point` can run after something further down: in a function, or in a loop.
+pub fn runs_later(document: &Document, point: Point) -> bool {
+    const LATER: [&str; 4] = [
+        "function_definition",
+        "while_statement",
+        "for_statement",
+        "c_style_for_statement",
+    ];
+    document
+        .node_at(point)
+        .is_some_and(|node| syntax::ancestor(node, &LATER).is_some())
+}
+
 /// Every use of a word in the script, whatever it means there.
 pub fn mentions(document: &Document, word: &str) -> Vec<Span> {
     let mut spans = Vec::new();

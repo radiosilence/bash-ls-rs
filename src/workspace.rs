@@ -298,7 +298,7 @@ impl Workspace {
     /// Every place to edit to rename the target at `position`, by script. A name that nothing
     /// declares is only that script's.
     pub fn uses(&self, uri: &Url, position: Position, target: &Target) -> Vec<(Url, Vec<Range>)> {
-        self.declared_uses(uri, position, target, false)
+        self.declared_uses(uri, position, target)
             .or_else(|| {
                 let document = self.document(uri)?;
                 let spans = rename::uses(document, &target.name, target.kind, None, None);
@@ -316,7 +316,7 @@ impl Workspace {
         };
         let point = document.point(position);
         let declared = rename::target(document, point)
-            .and_then(|target| self.declared_uses(uri, position, &target, true));
+            .and_then(|target| self.declared_uses(uri, position, &target));
         match declared {
             Some(uses) => uses
                 .into_iter()
@@ -333,14 +333,12 @@ impl Workspace {
     }
 
     /// The uses of the declaration the target at `position` has; none if nothing declares it.
-    /// With `above`, a global's include those written above it, which a function can hold and run
-    /// later. Renaming leaves them, as bash-language-server does.
+    /// A global's include those written above it, which a function can hold and run later.
     fn declared_uses(
         &self,
         uri: &Url,
         position: Position,
         target: &Target,
-        above: bool,
     ) -> Option<Vec<(Url, Vec<Range>)>> {
         let document = self.document(uri)?;
         let point = document.point(position);
@@ -379,33 +377,52 @@ impl Workspace {
                 Some((script, document.name_span(declaration).start))
             })
         };
-        let (declaring, start) = find(false).or_else(|| above.then(|| find(true)).flatten())?;
-        let start = (!above).then_some(start);
-        // What the declaring script sources sees the name too, unless it has its own.
-        let sourced = if above {
-            self.reachable(&declaring)
-        } else {
-            Vec::new()
+        let later = || find(true).filter(|_| rename::runs_later(document, point));
+        let (declaring, start) = find(false).or_else(later)?;
+        // Above the declaration, a name that runs at once is something else: the program that the
+        // function is named after, or the variable the script was given.
+        let only = |script: Url, start: Option<Point>| {
+            let (script, mut ranges): (Url, Vec<Range>) = in_script(&script, None, None)?;
+            let document = self.document(&script)?;
+            ranges.retain(|range| {
+                let point = document.point(range.start);
+                start.is_some_and(|start| point >= start) || rename::runs_later(document, point)
+            });
+            (!ranges.is_empty()).then_some((script, ranges))
         };
-        let sourced = sourced.into_iter().filter(|uri| {
-            let search = Search {
-                from: None,
-                ..search
-            };
-            *uri != declaring
-                && self
-                    .document(uri)
-                    .is_some_and(|document| rename::global_declaration(document, &search).is_none())
-        });
-        let others: indexmap::IndexSet<Url> = self
-            .linked_to(&declaring)
+        // What the declaring script sources sees the name too, unless it has its own. If it is
+        // sourced above the declaration, only what runs later does.
+        let linked = self.linked_to(&declaring);
+        let after: HashSet<Url> = self
+            .get(&declaring)
             .into_iter()
-            .chain(sourced)
+            .flat_map(|script| &script.sources)
+            .filter(|source| source.span.start > start)
+            .filter_map(|source| source.target.as_ref().ok())
+            .flat_map(|target| std::iter::once(target.clone()).chain(self.reachable(target)))
             .collect();
+        let sourced = self
+            .reachable(&declaring)
+            .into_iter()
+            .filter(|uri| {
+                let search = Search {
+                    from: None,
+                    ..search
+                };
+                let has_none = |document| rename::global_declaration(document, &search).is_none();
+                *uri != declaring
+                    && !linked.contains(uri)
+                    && self.document(uri).is_some_and(has_none)
+            })
+            .filter_map(|uri| {
+                let start = after.contains(&uri).then(Point::default);
+                only(uri, start)
+            });
         Some(
-            std::iter::once(in_script(&declaring, start, None))
-                .chain(others.iter().map(|uri| in_script(uri, None, None)))
-                .flatten()
+            only(declaring.clone(), Some(start))
+                .into_iter()
+                .chain(linked.iter().filter_map(|uri| in_script(uri, None, None)))
+                .chain(sourced)
                 .collect(),
         )
     }

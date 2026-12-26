@@ -510,6 +510,48 @@ fn references_include_what_is_above_the_declaration() {
 }
 
 #[test]
+fn renaming_reaches_what_is_above_the_declaration_and_what_is_sourced() {
+    let mut project = Project::new(&[
+        (
+            "main.sh",
+            "main() {\n  helper\n}\nhelper() { :; }\n. ./lib.sh\nmain\n",
+        ),
+        ("lib.sh", "helper\nf() { local helper=1; }\n"),
+    ]);
+    let rename = |project: &mut Project, line: usize, character: usize| {
+        let edit = project.ask(
+            "textDocument/rename",
+            "main.sh",
+            json!({ "position": { "line": line, "character": character }, "newName": "other" }),
+        );
+        ["main.sh", "lib.sh"].map(|name| {
+            let edits = &edit["changes"][project.uri(name)];
+            let mut edits = if edits.is_null() {
+                Vec::new()
+            } else {
+                places(edits)
+            };
+            edits.sort();
+            edits
+        })
+    };
+    for (line, character) in [(3, 1), (1, 3)] {
+        let [main, lib] = rename(&mut project, line, character);
+        assert_eq!(main, ["1:2-1:8", "3:0-3:6"]);
+        assert_eq!(lib, ["0:0-0:6"]);
+    }
+
+    // The first `ls` of each runs the program.
+    let mut project = Project::new(&[
+        ("main.sh", "ls\n. ./lib.sh\nf() { ls; }\nls() { :; }\nls\n"),
+        ("lib.sh", "ls\ng() { ls; }\n"),
+    ]);
+    let [main, lib] = rename(&mut project, 3, 0);
+    assert_eq!(main, ["2:6-2:8", "3:0-3:2", "4:0-4:2"]);
+    assert_eq!(lib, ["1:6-1:8"]);
+}
+
+#[test]
 fn a_new_name_is_new_to_every_script_it_runs_with() {
     let mut project = Project::new(&[
         ("lib.sh", "extracted() { :; }\n"),

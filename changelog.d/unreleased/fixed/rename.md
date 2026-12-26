@@ -1,0 +1,1 @@
+- **Renaming reaches every use.** It left out calls in a function above the declaration, and those in scripts that the declaring one sources, which then no longer ran.
