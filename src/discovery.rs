@@ -76,6 +76,15 @@ impl Pattern {
         let mut folders = VecDeque::from([root.to_owned()]);
         let mut linked = HashSet::new();
         let real_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        // A link back into the workspace leads to what is found anyway, and following it could go
+        // round for ever.
+        let leads_out = |link: &Path, linked: &mut HashSet<PathBuf>| {
+            link.canonicalize().is_ok_and(|real| {
+                !real.starts_with(&real_root)
+                    && !real_root.starts_with(&real)
+                    && linked.insert(real)
+            })
+        };
         let mut read = 0;
         while let Some(folder) = folders.pop_front() {
             if found.len() >= self.most || stopped() {
@@ -99,14 +108,26 @@ impl Pattern {
                     continue;
                 };
                 let name = entry.file_name();
-                let known = NAMES.iter().any(|known| name == *known);
+                let in_husky = folder.ends_with(".husky");
+                // Husky's hooks need no `#!` line. In `_` it keeps what it generates.
+                let known = NAMES.iter().any(|known| name == *known)
+                    || in_husky && path.extension().is_none();
+                if in_husky && name == "_" && !self.is_chosen {
+                    continue;
+                }
                 if !self.is_chosen && !known && name.as_encoded_bytes().starts_with(b".") {
                     let kept = HIDDEN.iter().chain(&tasks::FOLDERS).map(Path::new);
-                    folders.extend(
-                        kept.filter(|kept| kept.starts_with(&name))
-                            .map(|kept| folder.join(kept))
-                            .filter(|kept| kept.is_dir() && !self.ignores(root, kept)),
-                    );
+                    for kept in kept.filter(|kept| kept.starts_with(&name)) {
+                        let path = folder.join(kept);
+                        let is_link = (folder.canonicalize().ok().zip(path.canonicalize().ok()))
+                            .is_some_and(|(folder, real)| real != folder.join(kept));
+                        if path.is_dir()
+                            && !self.ignores(root, &path)
+                            && (!is_link || leads_out(&path, &mut linked))
+                        {
+                            folders.push_back(path);
+                        }
+                    }
                     continue;
                 }
                 let Ok(kind) = entry.file_type() else {
@@ -121,15 +142,7 @@ impl Pattern {
                     if self.ignores(root, &path) {
                         continue;
                     }
-                    // A link back into the workspace leads to what is found anyway, and following
-                    // it could go round for ever.
-                    let is_new = !kind.is_symlink()
-                        || path.canonicalize().is_ok_and(|real| {
-                            !real.starts_with(&real_root)
-                                && !real_root.starts_with(&real)
-                                && linked.insert(real)
-                        });
-                    if is_new {
+                    if !kind.is_symlink() || leads_out(&path, &mut linked) {
                         folders.push_back(path);
                     }
                 } else if !self.ignored.is_match(relative)
@@ -248,10 +261,13 @@ mod tests {
             (".config/other/lint", "#!/usr/bin/env bash"),
             (".githooks/pre-commit", "#!/bin/sh"),
             (".github/scripts/check.sh", ""),
+            (".husky/pre-commit", "npm test"),
+            (".husky/_/pre-commit", "#!/usr/bin/env sh"),
         ] {
             std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
             std::fs::write(root.join(file), text).unwrap();
         }
+        std::os::unix::fs::symlink("mise-tasks", root.join(".mise-tasks")).unwrap();
         let find = |config: &Config| -> Vec<String> {
             let mut found: Vec<_> = Pattern::new(config)
                 .unwrap()
@@ -269,6 +285,7 @@ mod tests {
                 ".envrc",
                 ".githooks/pre-commit",
                 ".github/scripts/check.sh",
+                ".husky/pre-commit",
                 ".mise/tasks/test",
                 "PKGBUILD",
                 "bin/tool",

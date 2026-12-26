@@ -169,6 +169,7 @@ impl Job {
             .as_deref()
             .into_iter()
             .chain(file.as_deref().and_then(Path::parent))
+            .chain(file.as_deref().and_then(tasks::project))
         {
             command.arg(format!("--source-path={}", folder.display()));
         }

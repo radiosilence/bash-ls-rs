@@ -37,7 +37,7 @@ enum Event {
     Found {
         search: usize,
         uri: Url,
-        document: Box<Document>,
+        read: Box<workspace::Read>,
     },
     /// Every script a finished search found.
     Searched {
@@ -439,6 +439,7 @@ impl Server {
                             .any(|end| uri.path().ends_with(&format!(".{end}")))
                     })
                     .map(|(uri, _)| uri.clone())
+                    .filter(|uri| !self.workspace.is_current(uri))
                     .collect();
                 for uri in unwatched {
                     self.workspace.refresh(&uri);
@@ -454,7 +455,8 @@ impl Server {
                     if self.workspace.get(&change.uri).is_some() {
                         self.workspace.refresh(&change.uri);
                     } else {
-                        appeared |= change.typ == FileChangeType::CREATED;
+                        // One can be created empty, and say that it is a script later.
+                        appeared |= change.typ != FileChangeType::DELETED;
                     }
                 }
                 if moved {
@@ -577,6 +579,7 @@ impl Server {
                 if stopped() {
                     return;
                 }
+                let modified = workspace::modified(&file);
                 let (Ok(text), Ok(uri)) =
                     (std::fs::read_to_string(&file), Url::from_file_path(&file))
                 else {
@@ -589,7 +592,7 @@ impl Server {
                 let _ = events.send(Event::Found {
                     search,
                     uri,
-                    document: Box::new(Document::new(text)),
+                    read: Box::new((Document::new(text), modified)),
                 });
             }
             let _ = events.send(Event::Searched { search, found });
@@ -608,11 +611,9 @@ impl Server {
                     self.report(linted.uri, linted.version, &linted.findings);
                 }
             }
-            Event::Found {
-                search,
-                uri,
-                document,
-            } if search == latest => self.workspace.insert_found(uri, *document),
+            Event::Found { search, uri, read } if search == latest => {
+                self.workspace.insert_found(uri, *read)
+            }
             Event::Searched { search, found } if search == latest => {
                 tracing::info!("found {} scripts in the workspace", found.len());
                 self.workspace.keep_found(&found);

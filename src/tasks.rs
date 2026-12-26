@@ -25,13 +25,32 @@ pub fn project(task: &Path) -> Option<&Path> {
 }
 
 /// The variables mise sets from a task's arguments, each declared by the line that describes it.
+///
+/// mise reads one block of these lines, which anything but its own markers and bare `#`s ends.
 pub fn arguments(document: &Document) -> Vec<Symbol> {
     let mut found = Vec::new();
+    // What the braces around a line belong to.
+    let mut around: Vec<&str> = Vec::new();
+    let mut begun = false;
     let mut start = 0;
     for line in document.text().split_inclusive('\n') {
         let place = start..start + line.trim_end().len();
         start += line.len();
-        if let Some(name) = usage(line).and_then(variable) {
+        let Some(said) = marked(line, "USAGE") else {
+            if begun && marked(line, "MISE").is_none() && line.trim_end() != "#" {
+                break;
+            }
+            continue;
+        };
+        begun = true;
+        if said == "}" {
+            around.pop();
+            continue;
+        }
+        // An `arg` of a flag is the flag's value, which the flag's own variable holds.
+        if !around.contains(&"flag")
+            && let Some(name) = variable(said)
+        {
             found.push(Symbol {
                 name,
                 kind: Kind::Variable,
@@ -41,6 +60,9 @@ pub fn arguments(document: &Document) -> Vec<Symbol> {
                 },
                 container: None,
             });
+        }
+        if said.ends_with('{') {
+            around.push(said.split_whitespace().next().unwrap_or_default());
         }
     }
     found
@@ -55,10 +77,16 @@ pub fn is_argument(document: &Document, name: &str) -> bool {
 
 /// What a `#USAGE`, `# USAGE` or `# [USAGE]` line says.
 pub fn usage(line: &str) -> Option<&str> {
+    marked(line, "USAGE")
+}
+
+fn marked<'l>(line: &'l str, marker: &str) -> Option<&'l str> {
     let rest = line.strip_prefix('#')?.trim_start();
-    let said = rest
-        .strip_prefix("USAGE")
-        .or_else(|| rest.strip_prefix("[USAGE]"))?;
+    let said = rest.strip_prefix(marker).or_else(|| {
+        rest.strip_prefix('[')?
+            .strip_prefix(marker)?
+            .strip_prefix(']')
+    })?;
     said.starts_with(char::is_whitespace).then(|| said.trim())
 }
 
@@ -71,10 +99,8 @@ fn variable(said: &str) -> Option<String> {
         None => rest.split_whitespace().next()?,
     };
     let name = match kind {
-        "arg" => written
-            .trim_end_matches('…')
-            .trim_end_matches('.')
-            .trim_matches(['<', '>', '[', ']']),
+        // `<file>`, `[file]…`, `[files...]`, `-- <file>` and `[-- file]`.
+        "arg" => written.trim_matches(|c: char| "<>[].…-".contains(c) || c.is_whitespace()),
         "flag" => {
             let options = || {
                 written
@@ -89,8 +115,33 @@ fn variable(said: &str) -> Option<String> {
         _ => return None,
     };
     let is_name = |character: char| character.is_ascii_alphanumeric() || "-_".contains(character);
-    (!name.is_empty() && name.chars().all(is_name))
-        .then(|| format!("usage_{}", name.replace('-', "_")))
+    (!name.is_empty() && name.chars().all(is_name)).then(|| format!("usage_{}", snake(name)))
+}
+
+/// `api_key` from `api-key`, `apiKey` or `API_KEY`, as usage writes it.
+fn snake(name: &str) -> String {
+    let letters: Vec<char> = name.chars().collect();
+    let mut written = String::new();
+    for (at, letter) in letters.iter().enumerate() {
+        if "-_".contains(*letter) {
+            if !written.is_empty() && !written.ends_with('_') {
+                written.push('_');
+            }
+            continue;
+        }
+        let before = at.checked_sub(1).map(|before| letters[before]);
+        let starts_word = letter.is_uppercase()
+            && before.is_some_and(|before| {
+                before.is_lowercase()
+                    || before.is_uppercase()
+                        && letters.get(at + 1).is_some_and(|next| next.is_lowercase())
+            });
+        if starts_word && !written.ends_with('_') {
+            written.push('_');
+        }
+        written.push(letter.to_ascii_lowercase());
+    }
+    written.trim_end_matches('_').to_owned()
 }
 
 #[cfg(test)]
@@ -111,8 +162,17 @@ mod tests {
              #USAGE   choices \"a\" \"b\"\n\
              #USAGE }\n\
              #USAGE complete \"version\" run=\"echo\"\n\
+             #\n\
+             #MISE quiet=true\n\
+             #USAGE flag \"--user\" {\n\
+             #USAGE   arg \"<no>\"\n\
+             #USAGE }\n\
+             #USAGE arg \"<FILE>\"\n\
+             #USAGE arg \"<apiHTTPToken>\"\n\
+             #USAGE arg \"[more...]\"\n\
+             #USAGE arg \"[-- rest]\"\n\
              # NOUSAGE arg \"<no>\"\n\
-             # USAGES arg \"<no>\"\n"
+             #USAGE arg \"<no>\"\n"
                 .into(),
         );
         let names: Vec<_> = arguments(&document)
@@ -127,7 +187,12 @@ mod tests {
                 "usage_dry_run",
                 "usage_output",
                 "usage_v",
-                "usage_api_key"
+                "usage_api_key",
+                "usage_user",
+                "usage_file",
+                "usage_api_http_token",
+                "usage_more",
+                "usage_rest"
             ]
         );
     }

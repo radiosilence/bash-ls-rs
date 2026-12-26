@@ -105,14 +105,17 @@ fn rewritten(
     } else {
         let path = path.trim_start_matches('/');
         let in_folder = finds(script.from, path);
+        let project = |folder: &'_ Path| tasks::project(&folder.join("_")).map(Path::to_owned);
+        let in_project = project(script.from).filter(|project| finds(project, path));
         let in_root = root.filter(|root| finds(root, path));
         // Whichever folder makes the path work now is the one it is relative to.
         let base = match written.folder {
-            Folder::None | Folder::Own if in_folder => script.to,
+            Folder::None | Folder::Own if in_folder => script.to.to_owned(),
             Folder::Own => return None,
-            Folder::None => in_root?,
+            Folder::None if in_project.is_some() => project(script.to)?,
+            Folder::None => in_root?.to_owned(),
         };
-        let relative = crate::completion::relative_path(base, &new);
+        let relative = crate::completion::relative_path(&base, &new);
         match written.folder {
             // Bash looks for a name without a slash on the `PATH`.
             Folder::None if !is_load && !written.in_comment && !relative.contains('/') => {

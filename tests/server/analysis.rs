@@ -923,12 +923,33 @@ fn a_mise_task_knows_its_arguments_and_what_it_sources() {
         .collect();
     assert_eq!(labels, ["usage_version", "usage_dry_run"]);
 
+    let files = json!({ "files": [{
+        "oldUri": project.uri("site/scripts/other"),
+        "newUri": project.uri("site/scripts/another"),
+    }] });
+    let moved = project.client.request("workspace/willRenameFiles", files);
+    let edits = &moved["changes"][project.uri(task)];
+    assert_eq!(edits[0]["newText"], "scripts/another", "{moved}");
+
     // Its name comes from the `#USAGE` line, so changing it here alone would break the task.
     let rename = json!({ "position": { "line": 6, "character": 14 }, "newName": "usage_release" });
     assert_eq!(
         project.ask("textDocument/rename", task, rename),
         Value::Null
     );
+}
+
+/// Waits until this many functions called `announce` are known.
+fn wait_for(client: &mut Client, count: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let found = client.request("workspace/symbol", json!({ "query": "announce" }));
+        if found.as_array().map_or(0, Vec::len) == count {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{found}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -947,13 +968,28 @@ fn a_task_that_was_never_opened_is_searched_with_what_it_sources() {
     }
     let settings = json!({ "shellcheckPath": "" });
     let mut client = Client::start(client::server(), Some(folder.path()), settings);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let found = client.request("workspace/symbol", json!({ "query": "announce" }));
-        if found.as_array().is_some_and(|found| found.len() == 1) {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "{found}");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    wait_for(&mut client, 1);
+}
+
+#[test]
+fn what_a_deleted_task_sourced_is_forgotten() {
+    let mut project = Project::new(&[]);
+    let folder = project.folder.path().to_owned();
+    std::fs::create_dir(folder.join("mise-tasks")).unwrap();
+    std::fs::write(folder.join("lib"), "announce() { :; }\n").unwrap();
+    let task = folder.join("mise-tasks/a");
+    std::fs::write(&task, "#!/bin/sh\n. ../lib\n").unwrap();
+    let settings = json!({ "shellcheckPath": "" });
+    project.client = Client::start(client::server(), Some(&folder), settings);
+    wait_for(&mut project.client, 1);
+    std::fs::remove_file(&task).unwrap();
+    std::fs::write(folder.join("new.sh"), "").unwrap();
+    let changes = json!({ "changes": [
+        { "uri": uri(&task), "type": 3 },
+        { "uri": uri(&folder.join("new.sh")), "type": 1 },
+    ] });
+    project
+        .client
+        .notify("workspace/didChangeWatchedFiles", changes);
+    wait_for(&mut project.client, 0);
 }

@@ -27,6 +27,11 @@ pub fn shell(uri: &Url, text: &str) -> Shell {
             name: "zsh".into(),
             stated: false,
         },
+        // husky runs its hooks with sh.
+        None if uri.path().contains("/.husky/") => Shell {
+            name: "sh".into(),
+            stated: false,
+        },
         None => Shell {
             name: "bash".into(),
             stated: false,
@@ -57,11 +62,15 @@ pub fn is_script(file: &Path) -> bool {
     shell.is_some_and(|shell| is_supported(&shell))
 }
 
-/// The shell in `#!/usr/bin/env -S usage bash`.
+/// The shell in `#!/usr/bin/env -S usage bash` or `usage exec sh`.
 fn after_usage(text: &str) -> Option<String> {
     let mut words = text.lines().next()?.split_whitespace();
     words.find(|word| word.rsplit('/').next() == Some("usage"))?;
-    words.next().map(str::to_owned)
+    words
+        .find(|word| !matches!(*word, "exec" | "x") && !word.starts_with('-'))?
+        .rsplit('/')
+        .next()
+        .map(str::to_owned)
 }
 
 /// A `shell=` directive, which counts only above the script's first command.
@@ -114,6 +123,8 @@ mod tests {
             ("a.sh", "echo\n# shellcheck shell=ksh\n", "bash", false),
             ("a.sh", "#!/usr/bin/python3\n", "python3", true),
             ("a", "#!/usr/bin/env -S usage bash\n", "bash", false),
+            ("a", "#!/usr/bin/env -S usage exec sh\n", "sh", false),
+            (".husky/pre-commit", "npm test\n", "sh", false),
             ("a", "#!/usr/bin/env -S uv run --script\n", "uv", true),
         ] {
             assert_eq!(

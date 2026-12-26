@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use indexmap::IndexMap;
 use lsp_types::{Location, Position, Range, Url};
@@ -18,6 +19,8 @@ use crate::tasks;
 pub enum Origin {
     /// Open in the editor, whose text wins over the disk's.
     Editor,
+    /// Open earlier.
+    Closed,
     /// Read because a known script sources it.
     Sourced,
     /// Found by looking through the workspace.
@@ -28,6 +31,8 @@ pub struct Script {
     pub document: Document,
     pub sources: Vec<Source>,
     pub origin: Origin,
+    /// When its file had last changed, if it was read from one.
+    modified: Option<SystemTime>,
 }
 
 impl Script {
@@ -76,6 +81,10 @@ impl Workspace {
     }
 
     pub fn insert(&mut self, uri: Url, document: Document, origin: Origin) {
+        self.insert_read(uri, (document, None), origin);
+    }
+
+    fn insert_read(&mut self, uri: Url, (document, modified): Read, origin: Origin) {
         let sources = sourcing::find(&document, &uri, self.root.as_deref());
         self.scripts.insert(
             uri,
@@ -83,18 +92,28 @@ impl Workspace {
                 document,
                 sources,
                 origin,
+                modified,
             },
         );
     }
 
     /// Adds a script found on disk, unless something better placed to know it already has.
-    pub fn insert_found(&mut self, uri: Url, document: Document) {
+    pub fn insert_found(&mut self, uri: Url, read: Read) {
         if self
             .get(&uri)
             .is_none_or(|script| script.origin == Origin::Found)
         {
-            self.insert(uri, document, Origin::Found);
+            self.insert_read(uri, read, Origin::Found);
         }
+    }
+
+    /// Whether a script's file is as it was when it was read.
+    pub fn is_current(&self, uri: &Url) -> bool {
+        self.get(uri).is_some_and(|script| {
+            script.origin == Origin::Editor
+                || script.modified.is_some()
+                    && uri.to_file_path().ok().and_then(|path| modified(&path)) == script.modified
+        })
     }
 
     /// Reads a script again after something else changed its file. One open in the editor stays as
@@ -107,8 +126,8 @@ impl Workspace {
             return;
         }
         match read(uri) {
-            Some(document) => {
-                self.insert(uri.clone(), document, origin);
+            Some(read) => {
+                self.insert_read(uri.clone(), read, origin);
                 self.load_sources(uri);
             }
             None => {
@@ -141,23 +160,24 @@ impl Workspace {
     /// Goes back to the file on disk once the editor closes it.
     pub fn close(&mut self, uri: &Url) {
         match read(uri) {
-            Some(document) => self.insert(uri.clone(), document, Origin::Sourced),
+            Some(read) => self.insert_read(uri.clone(), read, Origin::Closed),
             None => {
                 self.scripts.shift_remove(uri);
             }
         }
     }
 
-    /// Drops the scripts an earlier look through the workspace found and the latest did not.
+    /// Drops the scripts that the latest look through the workspace did not find, and that nothing
+    /// still known sources.
     pub fn keep_found(&mut self, found: &HashSet<Url>) {
-        let mut keep = found.clone();
+        let mut keep = HashSet::new();
         for (uri, script) in &self.scripts {
-            if script.origin != Origin::Found {
+            if matches!(script.origin, Origin::Editor | Origin::Closed) || found.contains(uri) {
+                keep.insert(uri.clone());
                 keep.extend(self.reachable(uri));
             }
         }
-        self.scripts
-            .retain(|uri, script| script.origin != Origin::Found || keep.contains(uri));
+        self.scripts.retain(|uri, _| keep.contains(uri));
     }
 
     /// Reads whatever `uri` sources, directly or not, that is not known yet.
@@ -174,7 +194,7 @@ impl Workspace {
             }
             for uri in missing {
                 match read(&uri) {
-                    Some(document) => self.insert(uri, document, Origin::Sourced),
+                    Some(read) => self.insert_read(uri, read, Origin::Sourced),
                     None => {
                         tracing::warn!("cannot read {uri}, which a script sources");
                         unreadable.insert(uri);
@@ -517,14 +537,24 @@ pub fn is_variable(document: &Document, point: Point) -> bool {
     rename::target(document, point).is_some_and(|target| target.kind == Kind::Variable)
 }
 
-fn read(uri: &Url) -> Option<Document> {
+/// A script from a file, and when that had last changed.
+pub type Read = (Document, Option<SystemTime>);
+
+pub fn modified(path: &Path) -> Option<SystemTime> {
+    path.metadata().ok()?.modified().ok()
+}
+
+fn read(uri: &Url) -> Option<Read> {
     let path = uri.to_file_path().ok()?;
     // Reading `/dev/stdin` or a pipe would wait, the first on what the editor sends.
     if !path.is_file() {
         return None;
     }
+    // Asked first, so that a change made while it is read is seen later.
+    let modified = modified(&path);
     let text = std::fs::read(path).ok()?;
-    Some(Document::new(String::from_utf8_lossy(&text).into_owned()))
+    let document = Document::new(String::from_utf8_lossy(&text).into_owned());
+    Some((document, modified))
 }
 
 /// The comment lines directly above `row`, without their `#`s.
