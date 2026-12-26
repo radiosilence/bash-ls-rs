@@ -889,6 +889,7 @@ const RELEASE: &str = r#"#!/usr/bin/env bash
 source "$MISE_PROJECT_ROOT/scripts/common"
 source scripts/other
 announce "$usage_version"
+echo "$usage_"
 "#;
 
 #[test]
@@ -915,7 +916,7 @@ fn a_mise_task_knows_its_arguments_and_what_it_sources() {
         assert_eq!(found[0]["uri"], project.uri(target));
     }
 
-    let completions = project.at("textDocument/completion", task, 6, 12);
+    let completions = project.at("textDocument/completion", task, 7, 13);
     let labels: Vec<_> = (completions.as_array().unwrap().iter())
         .map(|item| item["label"].as_str().unwrap())
         .filter(|label| label.starts_with("usage_"))
