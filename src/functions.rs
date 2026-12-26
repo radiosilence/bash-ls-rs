@@ -7,7 +7,7 @@ use std::fmt::Write;
 use lsp_types::Url;
 use tree_sitter::{Node, Point};
 
-use crate::declarations::{self, Kind};
+use crate::declarations::Kind;
 use crate::document::{Document, Span};
 use crate::syntax;
 use crate::workspace::Workspace;
@@ -302,7 +302,7 @@ impl<'w> Functions<'w> {
                 continue;
             };
             let symbols = if script == *uri {
-                declarations::outline(document)
+                document.outline().to_vec()
             } else {
                 document.exports().to_vec()
             };
@@ -322,8 +322,20 @@ impl<'w> Functions<'w> {
         }
     }
 
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.found.keys().map(String::as_str)
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.found.contains_key(name)
+    }
+
+    /// The function called `name`, if there is just one.
+    pub fn only(&self, name: &str) -> Option<Function<'w>> {
+        match &self.found.get(name)?[..] {
+            [(uri, span)] => Function::at(self.workspace, uri, *span),
+            _ => None,
+        }
     }
 
     /// The function a call at `point` runs: the last one declared before it, or else the first

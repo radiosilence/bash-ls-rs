@@ -1,0 +1,1 @@
+- **Hovering over a variable lists the values it is given**, and they are completed in `case` patterns and tests.

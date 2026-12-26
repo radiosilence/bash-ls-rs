@@ -9,9 +9,14 @@ use lsp_types::{
     MarkupContent, MarkupKind, Position, Range, TextEdit, Url,
 };
 use serde::{Deserialize, Serialize};
+use tree_sitter::Point;
 
+use crate::checks;
 use crate::declarations::{Kind, Symbol};
+use crate::document::Document;
+use crate::mise::{self, Tasks, Wanted};
 use crate::tasks;
+use crate::values;
 use crate::words::{self, Programs};
 use crate::workspace::{self, Workspace};
 
@@ -59,6 +64,7 @@ pub fn complete(
     snippets: bool,
     uri: &Url,
     position: Position,
+    is_bash: bool,
 ) -> Completions {
     let nothing = Completions {
         items: Vec::new(),
@@ -67,6 +73,12 @@ pub fn complete(
     let Some(document) = workspace.document(uri) else {
         return nothing;
     };
+    if let Some(items) = tasks_wanted(uri, document, position) {
+        return Completions {
+            items,
+            options: None,
+        };
+    }
     // The word being typed ends before the cursor.
     let before = document.point(Position::new(
         position.line,
@@ -90,7 +102,7 @@ pub fn complete(
     }
 
     let expands = matches!(word.as_deref(), Some("$" | "${"));
-    let mut items = Vec::new();
+    let mut items = compared(workspace, uri, document, position);
     if let Some(word) = &word {
         let mut declarations = workspace.declarations(uri, position);
         declarations.retain(|(_, symbol)| {
@@ -124,6 +136,15 @@ pub fn complete(
             options: None,
         };
     }
+    if let Some(word) = word.as_deref().filter(|word| !word.is_empty()) {
+        let known: HashSet<String> = items.iter().map(|item| item.label.clone()).collect();
+        let others = unsourced(workspace, uri, before, word, is_bash);
+        items.extend(
+            others
+                .into_iter()
+                .filter(|item| !known.contains(&item.label)),
+        );
+    }
 
     let wanted = |label: &&str| word.as_deref().is_none_or(|word| label.starts_with(word));
     let keywords = words::RESERVED.iter().copied().filter(wanted);
@@ -155,6 +176,127 @@ pub fn complete(
         })
     });
     Completions { items, options }
+}
+
+/// The values of the variable that what is typed is compared to.
+fn compared(
+    workspace: &Workspace,
+    uri: &Url,
+    document: &Document,
+    position: Position,
+) -> Vec<CompletionItem> {
+    let point = document.point(position);
+    let Some((variable, start)) = values::compared(document, point) else {
+        return Vec::new();
+    };
+    let typed = document
+        .line(point.row)
+        .and_then(|line| line.get(start.column..point.column))
+        .unwrap_or_default();
+    let is_quoted = document
+        .line(point.row)
+        .and_then(|line| line.get(..start.column))
+        .is_some_and(|line| line.ends_with(['"', '\'']));
+    let range = Range::new(document.position(start), position);
+    values::of(workspace, uri, variable)
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.is_empty() && value.starts_with(typed))
+        .filter_map(|value| {
+            let is_word = |character: char| {
+                character.is_ascii_alphanumeric() || "_-./:@%+,".contains(character)
+            };
+            let text = if value.chars().all(is_word) {
+                value.clone()
+            } else if value.contains(['"', '\'', '$', '`', '\\', '\n']) {
+                return None;
+            } else if is_quoted {
+                value.clone()
+            } else {
+                format!("\"{value}\"")
+            };
+            Some(CompletionItem {
+                sort_text: Some(format!("!{value}")),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(range, text))),
+                ..item(&value, CompletionItemKind::ENUM_MEMBER, Source::Symbol)
+            })
+        })
+        .collect()
+}
+
+/// The names of mise's tasks after `mise run`, or the flags of the one that is named.
+fn tasks_wanted(uri: &Url, document: &Document, position: Position) -> Option<Vec<CompletionItem>> {
+    let point = document.point(position);
+    let line = document.line(point.row)?.get(..point.column)?;
+    let wanted = mise::wanted(line)?;
+    let tasks = Tasks::of(&uri.to_file_path().ok()?).named;
+    let (Wanted::Task(typed) | Wanted::Flag { typed, .. }) = wanted;
+    let start = Point {
+        row: point.row,
+        column: point.column - typed.len(),
+    };
+    let range = Range::new(document.position(start), position);
+    let offer = |name: &str, detail: Option<&str>| CompletionItem {
+        detail: detail.map(str::to_owned),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+            range,
+            name.to_owned(),
+        ))),
+        ..item(name, CompletionItemKind::FUNCTION, Source::Symbol)
+    };
+    let found: Vec<CompletionItem> = match wanted {
+        Wanted::Task(typed) => tasks
+            .iter()
+            .filter(|(name, _)| name.starts_with(typed))
+            .map(|(name, task)| offer(name, task.description.as_deref()))
+            .collect(),
+        Wanted::Flag { task, typed } => (tasks.get(task)?.flags().iter())
+            .filter(|(flag, _)| flag.starts_with(typed))
+            .map(|(flag, said)| offer(flag, Some(said)))
+            .collect(),
+    };
+    (!found.is_empty()).then_some(found)
+}
+
+/// The functions of scripts that `uri` does not source yet, each with the line that would.
+fn unsourced(
+    workspace: &Workspace,
+    uri: &Url,
+    point: Point,
+    word: &str,
+    is_bash: bool,
+) -> Vec<CompletionItem> {
+    let Some((uri, script)) = workspace.entry(uri) else {
+        return Vec::new();
+    };
+    let document = &script.document;
+    let is_command = document
+        .node_at(point)
+        .and_then(|node| node.parent())
+        .is_some_and(|parent| parent.kind() == "command_name");
+    if !is_command || checks::is_hosted(uri) {
+        return Vec::new();
+    }
+    let Some(place) = checks::place(document, point) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (library, symbol) in
+        checks::libraries(workspace, uri, is_bash, |name| name.starts_with(word))
+    {
+        if let Some((span, line)) = checks::source_line(&place, uri, library, is_bash) {
+            found.push(CompletionItem {
+                detail: Some(format!("source {}", relative(uri, library))),
+                documentation: describe(workspace, uri, library, symbol)
+                    .map(Documentation::MarkupContent),
+                // After what the script can call already.
+                sort_text: Some(format!("~{}", symbol.name)),
+                additional_text_edits: Some(vec![TextEdit::new(document.range(span), line)]),
+                ..item(&symbol.name, CompletionItemKind::FUNCTION, Source::Symbol)
+            });
+        }
+    }
+    found
 }
 
 impl Options {
@@ -223,11 +365,16 @@ pub fn manual(page: &str) -> MarkupContent {
 }
 
 /// The path to `to` from the folder `from` is in.
-fn relative(from: &Url, to: &Url) -> String {
-    let (Ok(from), Ok(to)) = (from.to_file_path(), to.to_file_path()) else {
-        return to.to_string();
-    };
-    relative_path(from.parent().unwrap_or(Path::new("/")), &to)
+pub fn relative(from: &Url, to: &Url) -> String {
+    match to.to_file_path() {
+        Ok(path) if from.to_file_path().is_ok() => relative_to(from, &path),
+        _ => to.to_string(),
+    }
+}
+
+pub fn relative_to(from: &Url, to: &Path) -> String {
+    let from = from.to_file_path().unwrap_or_default();
+    relative_path(from.parent().unwrap_or(Path::new("/")), to)
 }
 
 pub fn relative_path(folder: &Path, to: &Path) -> String {

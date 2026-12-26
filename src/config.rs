@@ -16,6 +16,9 @@ pub struct Config {
     /// How many of the workspace's scripts are read ahead of being opened; 0 reads none.
     pub background_analysis_max_files: usize,
     pub background_analysis_ignore: Vec<String>,
+    /// Report calls that give a function the wrong number of arguments, and commands that nothing
+    /// defines.
+    pub enable_call_diagnostics: bool,
     /// Report a `source` whose file cannot be worked out.
     pub enable_source_error_diagnostics: bool,
     pub glob_pattern: Trimmed,
@@ -34,6 +37,7 @@ impl Default for Config {
         Self {
             background_analysis_max_files: 500,
             background_analysis_ignore: vec!["**/node_modules/**".into(), "**/.git/**".into()],
+            enable_call_diagnostics: true,
             enable_source_error_diagnostics: false,
             glob_pattern: Trimmed("**/*@(.sh|.inc|.bash|.command)".into()),
             log_level: LogLevel::default(),
@@ -164,6 +168,11 @@ impl Layers {
             &mut base,
             "enableSourceErrorDiagnostics",
             flag("ENABLE_SOURCE_ERROR_DIAGNOSTICS"),
+        );
+        set(
+            &mut base,
+            "enableCallDiagnostics",
+            flag("ENABLE_CALL_DIAGNOSTICS"),
         );
         set(&mut base, "globPattern", text("GLOB_PATTERN"));
         set(

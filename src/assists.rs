@@ -885,6 +885,16 @@ fn rewrites(
                 found.extend(split_declaration(workspace, uri, document, node));
             }
             "if_statement" => found.extend(invert(workspace, uri, document, node)),
+            "command_substitution" => {
+                let functions = functions::Functions::of(workspace, uri);
+                if let Some((title, edit)) = fewer_processes(document, node, is_bash)
+                    && !["cat", "seq", "basename"]
+                        .iter()
+                        .any(|name| functions.has(name))
+                {
+                    found.push(rewrite(title, vec![edit]));
+                }
+            }
             "function_definition" if is_bash => {
                 if let (Some(name), Some(body)) = (
                     node.child_by_field_name("name"),
@@ -1023,6 +1033,80 @@ fn split_declaration(
 }
 
 /// Swaps the two branches of an `if` with a single `else`.
+/// Writes what starts a program as something the shell, or one program fewer, does alike.
+fn fewer_processes(
+    document: &Document,
+    node: Node,
+    is_bash: bool,
+) -> Option<(&'static str, (Span, String))> {
+    if node.has_error() {
+        return None;
+    }
+    let called = |command: Node| -> Option<(String, Vec<String>)> {
+        if command.kind() != "command"
+            || functions::command_name(command) != command.named_child(0)?.named_child(0)
+        {
+            return None;
+        }
+        let name = document.source(functions::command_name(command)?);
+        let arguments = functions::arguments(command);
+        // A redirect or an assignment is a child too.
+        let is_whole = command.named_child_count() == arguments.len() + 1;
+        let said = |argument: &Node| document.source(*argument).to_owned();
+        is_whole.then(|| (name.to_owned(), arguments.iter().map(said).collect()))
+    };
+    let parts = syntax::named_children(node);
+    let [command] = parts[..] else {
+        return None;
+    };
+    let (name, arguments) = called(command)?;
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match (name.as_str(), &arguments[..]) {
+        ("cat", [file])
+            if is_bash
+                && match functions::arguments(command)[0] {
+                    // `cat -` reads standard input, and a variable alone could hold that.
+                    word if word.kind() == "string" => {
+                        !functions::is_many(word, document)
+                            && syntax::named_children(word).into_iter().any(|part| {
+                                part.kind() == "string_content" && document.source(part) != "-"
+                            })
+                            && !file.starts_with("\"-")
+                    }
+                    word if word.kind() == "word" => {
+                        !file.starts_with('-') && !file.contains(['*', '?', '[', '{', '~'])
+                    }
+                    word => word.kind() == "raw_string" && !file.starts_with("'-"),
+                } =>
+        {
+            Some(("Read with `$(<…)`", (Span::of(node), format!("$(<{file})"))))
+        }
+        ("basename", ["\"$0\""]) => Some(("Use `${0##*/}`", (Span::of(node), "${0##*/}".into()))),
+        ("seq", ends)
+            if is_bash
+                && node.parent()?.kind() == "for_statement"
+                && !document.text().contains("IFS") =>
+        {
+            let (first, last) = match ends {
+                [last] => ("1", *last),
+                [first, last] => (*first, *last),
+                _ => return None,
+            };
+            let number = |text: &str| {
+                let is_written_plainly = text == "0" || !text.starts_with('0');
+                text.parse::<u32>().ok().filter(|_| is_written_plainly)
+            };
+            (number(first)? <= number(last)?).then(|| {
+                (
+                    "Use a range",
+                    (Span::of(node), format!("{{{first}..{last}}}")),
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
 fn invert(workspace: &Workspace, uri: &Url, document: &Document, node: Node) -> Option<Assist> {
     let children = syntax::children(node);
     let place = |kind: &str| children.iter().position(|child| child.kind() == kind);

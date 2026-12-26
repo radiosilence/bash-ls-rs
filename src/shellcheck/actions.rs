@@ -12,6 +12,9 @@ use super::{Finding, Reported};
 use crate::document::Document;
 use crate::syntax;
 
+/// The kind an editor asks for to fix everything as it saves.
+pub const FIX_ALL: &str = "source.fixAll.shellcheck";
+
 /// Every finding with the actions that answer it.
 pub fn actions(uri: &Url, document: &Document, findings: &[Finding]) -> Vec<Reported> {
     let top: Vec<Node> = syntax::named_children(document.root());
@@ -37,8 +40,15 @@ pub fn actions(uri: &Url, document: &Document, findings: &[Finding]) -> Vec<Repo
             };
             let code = finding.code;
             let mut actions = Vec::new();
-            if let Some(edits) = fix(finding, document) {
-                actions.push(action(format!("Apply fix for SC{code}"), edits));
+            let fix = fix(finding, document);
+            if let Some(edits) = &fix {
+                actions.push(action(format!("Apply fix for SC{code}"), edits.clone()));
+            }
+            // "This function is never invoked."
+            if code == 2329
+                && let Some((title, edit)) = removal(document, diagnostic.range.start)
+            {
+                actions.push(action(title, vec![edit]));
             }
             // Above the first command a directive covers the whole file, so it is not offered as
             // covering that command alone.
@@ -71,6 +81,7 @@ pub fn actions(uri: &Url, document: &Document, findings: &[Finding]) -> Vec<Repo
                 id,
                 diagnostic,
                 actions,
+                fix,
             }
         })
         .collect()
@@ -106,6 +117,120 @@ fn fix(finding: &Finding, document: &Document) -> Option<Vec<TextEdit>> {
     ranges.sort_by_key(|range| (range.start, range.end));
     let apart = ranges.windows(2).all(|pair| pair[0].end <= pair[1].start);
     (apart && !edits.is_empty()).then_some(edits)
+}
+
+/// Every fix that touches nothing an earlier one does, as one action.
+pub fn fix_all(
+    uri: &Url,
+    document: &Document,
+    reported: &[Reported],
+) -> Option<CodeActionOrCommand> {
+    let mut edits: Vec<TextEdit> = Vec::new();
+    for fix in reported.iter().filter_map(|reported| reported.fix.as_ref()) {
+        let apart = fix.iter().all(|new| {
+            edits
+                .iter()
+                .all(|edit| new.range.end < edit.range.start || edit.range.end < new.range.start)
+        });
+        // ShellCheck counts columns wrong in backticks within backticks.
+        let is_placed = fix.iter().all(|new| {
+            document
+                .node_at(document.point(new.range.start))
+                .is_some_and(|node| {
+                    syntax::ancestors(node).all(|node| {
+                        let said = document.source(node);
+                        !(said.starts_with('`') && said.contains("\\`"))
+                    })
+                })
+        });
+        if apart && is_placed {
+            edits.extend(fix.iter().cloned());
+        }
+    }
+    // It can be run on every save, unseen, so what it leaves has to parse.
+    let mut text = document.text().to_owned();
+    let mut placed: Vec<_> = edits
+        .iter()
+        .map(|edit| {
+            let offset = |position| document.offset(document.point(position));
+            (
+                offset(edit.range.start)..offset(edit.range.end),
+                &edit.new_text,
+            )
+        })
+        .collect();
+    placed.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
+    for (range, new) in placed {
+        text.replace_range(range, new);
+    }
+    if !document.root().has_error() && syntax::parse(&text).root_node().has_error() {
+        return None;
+    }
+    (!edits.is_empty()).then(|| {
+        CodeActionOrCommand::CodeAction(CodeAction {
+            title: "Apply every ShellCheck fix".into(),
+            kind: Some(CodeActionKind::new(FIX_ALL)),
+            edit: Some(WorkspaceEdit::new(HashMap::from([(uri.clone(), edits)]))),
+            ..CodeAction::default()
+        })
+    })
+}
+
+/// Takes out the function that starts at `position`, with the comment above it and a blank line.
+fn removal(document: &Document, position: Position) -> Option<(String, TextEdit)> {
+    let node = document.node_at(document.point(position))?;
+    let function = std::iter::successors(Some(node), Node::parent)
+        .find(|node| node.kind() == "function_definition")?;
+    let name = document.source(function.child_by_field_name("name")?);
+    let (start, end) = (function.start_position(), function.end_position());
+    let is_blank = |text: Option<&str>| text.is_some_and(|text| text.trim().is_empty());
+    let alone = is_blank(document.line(start.row)?.get(..start.column))
+        && is_blank(document.line(end.row)?.get(end.column..));
+    // An empty body would be a mistake, so one that holds nothing else keeps it.
+    let parent = function.parent()?;
+    let others = parent
+        .named_children(&mut parent.walk())
+        .filter(|child| *child != function && child.kind() != "comment")
+        .count();
+    let stays_whole = match parent.kind() {
+        "program" => true,
+        "compound_statement" => others > 0,
+        _ => false,
+    };
+    if !alone || end.row == document.end().row || !stays_whole {
+        return None;
+    }
+    let first = (0..start.row)
+        .rev()
+        .take_while(|row| {
+            document.line(*row).is_some_and(|line| {
+                let line = line.trim_start();
+                line.starts_with('#') && !line.starts_with("#!")
+            })
+        })
+        .last()
+        .unwrap_or(start.row);
+    // The comment at the top of a script is about the script.
+    let first = if first == 0
+        || document
+            .line(first - 1)
+            .is_some_and(|line| line.starts_with("#!"))
+    {
+        start.row
+    } else {
+        first
+    };
+    let next = end.row + 1 + usize::from(is_blank(document.line(end.row + 1)));
+    let at = |row| document.position(Point { row, column: 0 });
+    let range = if next > document.end().row {
+        Range::new(at(first), document.position(document.end()))
+    } else {
+        Range::new(at(first), at(next))
+    };
+    Some((
+        format!("Remove `{name}`"),
+        TextEdit::new(range, String::new()),
+    ))
 }
 
 /// Turns a rule off in one of `comments`, or on a line of its own above `row`; none if it is off.
@@ -157,7 +282,7 @@ fn disable(
 }
 
 /// The innermost command around `position` that starts a line, so a comment can go above it.
-fn command_at(document: &Document, position: Position) -> Option<Node<'_>> {
+pub fn command_at(document: &Document, position: Position) -> Option<Node<'_>> {
     const COMMANDS: [&str; 17] = [
         "command",
         "declaration_command",

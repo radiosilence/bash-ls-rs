@@ -41,11 +41,12 @@ One loop in `src/server.rs` owns every script, parses it and answers from it. Wh
 - `document.rs`, `syntax.rs`: a script's text, tree and positions. Everything inside uses tree-sitter's points, whose columns are bytes; UTF-16 stays at the edges of `Document`.
 - `declarations.rs`, `inputs.rs`, `rename.rs`: what a script declares, what `read` and `mapfile` set, and what a rename reaches.
 - `functions.rs`, `navigation.rs`: what a function takes, which function a call runs, and what follows: signatures, hints and the call hierarchy.
+- `checks.rs`, `values.rs`: the server's own diagnostics with their fixes, and what a variable can hold.
 - `assists.rs`: refactoring. `structure.rs`, `tokens.rs`: folds, selections, the outline as a tree, and colours.
 - `workspace.rs`, `sourcing.rs`, `discovery.rs`: every known script, what sources what, and the search for unopened ones.
 - `shellcheck/`, `shfmt.rs`, `words.rs`, `process.rs`: the programs it runs.
 - `completion.rs`, `config.rs`, `shebang.rs`: completion, settings and which shell a script is for.
-- `tasks.rs`: where mise keeps file tasks, and the arguments they declare.
+- `tasks.rs`: where mise keeps file tasks, and the arguments they declare. `mise.rs`: the tasks `mise run` can run.
 
 ## Invariants
 
@@ -55,6 +56,7 @@ One loop in `src/server.rs` owns every script, parses it and answers from it. Wh
 - **Settings keep bash-language-server's names and variables**, so an editor set up for it needs no change.
 - **A program that is missing or fails costs only its own feature.**
 - **A refactoring that might change what a script does is not offered.** `tests/server/analysis.rs` runs each script before and after. The exception is splitting `local x=$(…)`, whose purpose is that a failure is no longer hidden.
+- **A diagnostic of this server's own is certain, or is not given.** `checks.rs` gives up on a script as soon as something in it could make the finding wrong. What ShellCheck reports is left to it.
 - **A script can be part of another file.** kakehashi then gives it an empty first line and its indentation there, so an edit goes on a line the script has, indented like it.
 - **ShellCheck's rules are never copied here.** It is GPL and this is MIT; it stays a program that is run.
 - **The release archive names are a contract with whatever downloads them**: `bash-ls-rs-<target>.tar.gz`, or `.zip` on Windows.

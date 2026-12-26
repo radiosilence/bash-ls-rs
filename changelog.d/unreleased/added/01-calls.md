@@ -1,0 +1,1 @@
+- **It reports calls that cannot be right.** An argument missing that the function asks for with `${1:?}`, an extra one, and a misspelt command or mise task, each with fixes. `enableCallDiagnostics` turns them off. A command that nothing runs can be sourced from the script that defines it, or written.
