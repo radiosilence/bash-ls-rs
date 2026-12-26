@@ -320,9 +320,10 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
 fn is_meant(ours: Option<&&str>, theirs: Option<&&str>, inside: Option<&str>) -> bool {
     // Taken apart as text, as `without_places` leaves something that is not quite JSON.
     let items = |answer: Option<&&str>| -> Vec<String> {
-        let items = answer.map_or("", |answer| answer.trim_matches(['[', ']', '"', '{', '}']));
-        let items = items.split("},{").filter(|item| !item.is_empty());
-        items.map(str::to_owned).collect()
+        let ends = ['[', ']', '"', '{', '}'];
+        let items = answer.map_or("", |answer| answer).split("},{");
+        let items = items.map(|item| item.trim_matches(ends).to_owned());
+        items.filter(|item| !item.is_empty()).collect()
     };
     let theirs = items(theirs);
     items(ours).iter().all(|item| {
