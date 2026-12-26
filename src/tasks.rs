@@ -99,18 +99,20 @@ fn variable(said: &str) -> Option<String> {
         None => rest.split_whitespace().next()?,
     };
     let name = match kind {
-        // `<file>`, `[file]…`, `[files...]`, `-- <file>` and `[-- file]`.
-        "arg" => written.trim_matches(|c: char| "<>[].…-".contains(c) || c.is_whitespace()),
+        // `<file>`, `[file]…`, `[files...]`, `-- <file>` or `[-- file]`. Of several, the first names it.
+        "arg" => written
+            .split(['>', ']'])
+            .next()?
+            .trim_matches(|c: char| "<[.…-".contains(c) || c.is_whitespace()),
+        // `-o --output <file>`, `--output=<file>`, or `out: --output <file>`, which names it `out`.
         "flag" => {
-            let options = || {
-                written
-                    .split_whitespace()
-                    .filter(|word| word.starts_with('-'))
-            };
-            options()
-                .find_map(|option| option.strip_prefix("--"))
-                .or_else(|| options().next()?.strip_prefix('-'))?
-                .trim_end_matches('.')
+            let mut words = written.split_whitespace();
+            let named = words.clone().next().and_then(|word| word.strip_suffix(':'));
+            named
+                .or_else(|| words.clone().find_map(|word| word.strip_prefix("--")))
+                .or_else(|| words.find_map(|word| word.strip_prefix('-')))?
+                .split(['=', '[', '<', '.', '…'])
+                .next()?
         }
         _ => return None,
     };
@@ -122,6 +124,8 @@ fn variable(said: &str) -> Option<String> {
 fn snake(name: &str) -> String {
     let letters: Vec<char> = name.chars().collect();
     let mut written = String::new();
+    // Digits belong to the letters before them.
+    let mut after_lowercase = false;
     for (at, letter) in letters.iter().enumerate() {
         if "-_".contains(*letter) {
             if !written.is_empty() && !written.ends_with('_') {
@@ -129,14 +133,12 @@ fn snake(name: &str) -> String {
             }
             continue;
         }
-        let before = at.checked_sub(1).map(|before| letters[before]);
         let starts_word = letter.is_uppercase()
-            && before.is_some_and(|before| {
-                before.is_lowercase()
-                    || before.is_uppercase()
-                        && letters.get(at + 1).is_some_and(|next| next.is_lowercase())
-            });
-        if starts_word && !written.ends_with('_') {
+            && (after_lowercase || letters.get(at + 1).is_some_and(|next| next.is_lowercase()));
+        if letter.is_alphabetic() {
+            after_lowercase = letter.is_lowercase();
+        }
+        if starts_word && !written.is_empty() && !written.ends_with('_') {
             written.push('_');
         }
         written.push(letter.to_ascii_lowercase());
@@ -169,6 +171,11 @@ mod tests {
              #USAGE }\n\
              #USAGE arg \"<FILE>\"\n\
              #USAGE arg \"<apiHTTPToken>\"\n\
+             #USAGE arg \"<s3Bucket>\"\n\
+             #USAGE arg \"<from> <to>\"\n\
+             #USAGE flag \"--log=<file>\"\n\
+             #USAGE flag \"--colour[=<when>]\"\n\
+             #USAGE flag \"out: -o --destination <file>\"\n\
              #USAGE arg \"[more...]\"\n\
              #USAGE arg \"[-- rest]\"\n\
              # NOUSAGE arg \"<no>\"\n\
@@ -191,6 +198,11 @@ mod tests {
                 "usage_user",
                 "usage_file",
                 "usage_api_http_token",
+                "usage_s3_bucket",
+                "usage_from",
+                "usage_log",
+                "usage_colour",
+                "usage_out",
                 "usage_more",
                 "usage_rest"
             ]
