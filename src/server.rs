@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::commands::Commands;
 use crate::completion::{self, Data, Source};
 use crate::config::{Config, Layers, LogLevel, SECTION};
 use crate::declarations::{self, Kind, Symbol};
@@ -94,7 +95,7 @@ fn capabilities() -> ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncKind::INCREMENTAL.into()),
         completion_provider: Some(CompletionOptions {
             resolve_provider: Some(true),
-            trigger_characters: Some(["$", "{", "-"].map(str::to_owned).into()),
+            trigger_characters: Some(["$", "{", "-", "/"].map(str::to_owned).into()),
             ..CompletionOptions::default()
         }),
         hover_provider: Some(true.into()),
@@ -192,6 +193,7 @@ struct Server {
     /// The latest search of the workspace. An earlier one stops when it sees it is not.
     search: Arc<AtomicUsize>,
     programs: Arc<Programs>,
+    commands: Commands,
     manual: Arc<Manual>,
     /// Requests sent to the client that ask for its settings.
     asked: HashSet<RequestId>,
@@ -259,6 +261,7 @@ impl Server {
             reported: HashMap::new(),
             search: Arc::default(),
             programs: Arc::default(),
+            commands: Commands::default(),
             manual: Arc::default(),
             asked: HashSet::new(),
             requests: 0,
@@ -1055,20 +1058,38 @@ impl Server {
             document.is_some_and(|document| shebang::shell(uri, document.text()).name == "bash");
         let found = completion::complete(
             &self.workspace,
-            &self.programs,
+            (&self.programs, &self.commands),
             self.snippets,
             uri,
             position,
             is_bash,
         );
-        let mut items = found.items;
-        match found.options {
-            None => reply.send(items),
-            Some(options) => reply.later(move |reply| {
-                items.extend(options.items());
+        let answer = |reply: &Reply, items, is_partial| {
+            if is_partial {
+                reply.send(CompletionList {
+                    is_incomplete: true,
+                    items,
+                });
+            } else {
                 reply.send(items);
-            }),
+            }
+        };
+        if found.options.is_none() && found.paths.is_none() {
+            return answer(&reply, found.items, found.is_partial);
         }
+        reply.later(move |reply| {
+            let mut items = found.items;
+            let mut is_partial = found.is_partial;
+            if let Some(options) = found.options {
+                items.extend(options.items());
+            }
+            if let Some(paths) = found.paths {
+                let (files, has_more) = paths.items();
+                items.extend(files);
+                is_partial |= has_more;
+            }
+            answer(reply, items, is_partial);
+        });
     }
 
     /// Fills in the documentation of the one item the editor shows it for.

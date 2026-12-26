@@ -18,6 +18,7 @@ anounce hello world       # Nothing here is called `anounce`. Did you mean `anno
 ```
 
 - **You see what a function takes.** The calls above are shown as `announce what: hello where: world`, though bash has no named parameters.
+- **It completes the commands you run.** `git ch` offers `checkout` and `cherry-pick`, and `docker compose up --` its options, each with what it does. It knows 700 commands without running them.
 - **You can call what you have not sourced.** Choose a function from another script and the `source` line is added.
 - **You can change a script without breaking it.** Rename a function in every script that calls it, extract one from a few lines, or move a file and have what sources it follow.
 - **Warnings keep up with you.** ShellCheck starts at once rather than after half a second, so the first findings in a short script take 38 ms instead of 543.
@@ -65,6 +66,7 @@ Everything bash-language-server does, and:
 
 - **Parameters.** It reads what a function takes from how the function uses `$1`, `$2` and `shift`. `local name=$1 greeting=${2:-hello}` makes `greet name [greeting]`, shown while you type a call and as hints on the calls there are.
 - **Calls that cannot be right.** It reports a call that leaves out an argument its function asks for with `${1:?}` or gives more than it takes, and a misspelt command, each with fixes. On a command that nothing runs it offers to source the script that defines it, or to write the function. It says nothing where it cannot be sure, such as in a script that uses `eval` or sources a file it cannot find. `# bash-ls-rs disable=missing-argument` on the line above turns a check off there, or for the whole script when it is at the top.
+- **Completion that fits.** Subcommands, options and their values for 700 commands, also after `sudo` or `env`. Files where a command takes them, from the script's folder and the workspace's, and only folders after `cd`. Only variables after `$`, only commands where one goes, and nothing in prose. What your scripts declare comes before what the system has.
 - **Completing what is not sourced yet.** A function of a script that only defines things is offered everywhere in the project, and choosing it adds the `source` line.
 - **Values.** Hovering over a variable lists what it is set to, where every place that sets it can be read: an assignment, a loop, the calls of its function, or the `choices` of a mise task. The same values are completed as `case` patterns and beside `=` in a test.
 - **Every fix at once.** The action `source.fixAll` applies all of ShellCheck's own fixes, which an editor can do as it saves. A function ShellCheck finds unused is faded and can be removed.
@@ -177,7 +179,7 @@ An editor sends these under `bashIde`, or as `initializationOptions`. The enviro
 | `shfmt.simplifyCode` | `SHFMT_SIMPLIFY_CODE` | `false` | Simplify as well as format |
 | `shfmt.spaceRedirects` | `SHFMT_SPACE_REDIRECTS` | `false` | Put a space after a redirect |
 
-With [bash-completion](https://github.com/scop/bash-completion) installed, a command's options are completed too. For a command it does not know, `BASH_LSP_COMPLETE_LONGOPTS=1` lets it run the command with `--help` to find them.
+The options of a command this server does not know come from [bash-completion](https://github.com/scop/bash-completion), if it is installed. For one that does not know it either, `BASH_LSP_COMPLETE_LONGOPTS=1` lets it run the command with `--help` to find them.
 
 ## Where it differs from bash-language-server
 
@@ -185,6 +187,7 @@ With [bash-completion](https://github.com/scop/bash-completion) installed, a com
 - Renaming a function, from its definition or below, also changes calls of it in functions above it. bash-language-server leaves them with the old name. They keep it if they might run before the function is defined, or if the script may not define it.
 - `source "$(dirname "$0")/lib.sh"` is followed, as `source "$folder/lib.sh"` is by both.
 - A script that does not end in `.sh`, `.bash`, `.inc`, `.command` or `.bats`, and is not in a folder of mise tasks, is read again when one that does changes, or when it is opened.
+- Completion offers only what fits where it is asked for. bash-language-server offers every function, variable and program anywhere.
 - There is no `explainshellEndpoint`: hover shows man pages and `help`, and never sends a command to a website.
 - A `bashIde` setting changes only itself. In bash-language-server, sending any of them puts the rest back to their defaults, whatever the environment says.
 - Formatting edits the lines that change instead of replacing the file, which keeps the cursor and folds where they are.
@@ -200,4 +203,4 @@ ShellCheck, shfmt, `man` and bash's own `help`, never the script being edited, a
 
 ## Licence
 
-MIT, in [LICENSE](LICENSE), which also credits the projects this is ported from.
+MIT, in [LICENSE](LICENSE), which also credits the projects this is ported from. The descriptions of commands are [Fig's](https://github.com/withfig/autocomplete), under the MIT licence in [src/commands.LICENSE](src/commands.LICENSE). They are from May 2025, so a newer option can be missing.

@@ -1,0 +1,1 @@
+- **Subcommands, options and their values are completed for 700 commands**, such as `git checkout` and `docker compose up`, without bash-completion and without running anything.
