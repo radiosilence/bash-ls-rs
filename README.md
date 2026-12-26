@@ -2,6 +2,38 @@
 
 A language server for bash: completion, hover, navigation, renaming, [ShellCheck](https://www.shellcheck.net) diagnostics and fixes, and formatting with [shfmt](https://github.com/mvdan/sh). It is a port of [bash-language-server](https://github.com/bash-lsp/bash-language-server) to Rust, takes the same settings, and does more with what it knows about a script.
 
+## Quick start
+
+```sh
+brew install radiosilence/tap/bash-ls-rs
+# or, with ShellCheck and shfmt
+mise use -g github:radiosilence/bash-ls-rs shellcheck shfmt
+# or
+cargo install --locked bash-ls-rs
+```
+
+Then have your editor run `bash-ls-rs start`. In Zed, that is these settings:
+
+```json
+{
+  "lsp": {
+    "bash-language-server": {
+      "binary": { "path": "bash-ls-rs", "arguments": ["start"] }
+    }
+  },
+  "languages": {
+    "Shell Script": {
+      "inlay_hints": { "enabled": true },
+      "semantic_tokens": "combined"
+    }
+  }
+}
+```
+
+[Editors](#editors) has more on Zed, including shell inside YAML and other files, and the settings for Helix. Anywhere else, use it where you would `bash-language-server`.
+
+Diagnostics need `shellcheck` on the `PATH` and formatting needs `shfmt`; the rest works without them.
+
 ## Why use it
 
 ShellCheck reads one script and knows bash very well. This server also knows your project: which functions there are, what they take, which script has them, and what mise can run. It uses that as you type:
@@ -45,6 +77,8 @@ Everything bash-language-server does, and:
 - **Semantic tokens** that tell functions, builtins and programs apart. A command that nothing runs has none.
 - **Folding, growing the selection by syntax, a nested outline, and formatting a selection.**
 
+It is for bash and POSIX sh. A zsh script is read as bash, which gets much of it right, and ShellCheck does not support it.
+
 It works on scripts inside other files too, through [kakehashi](https://github.com/atusy/kakehashi) or its [extension for Zed](https://github.com/radiosilence/zed-kakehashi).
 
 ## Speed
@@ -84,45 +118,17 @@ As each server lists them when it starts.
 | Semantic tokens, folding, selection ranges | | ✓ |
 | Formatting a selection | | ✓ |
 
-## Installing
-
-```sh
-brew install radiosilence/tap/bash-ls-rs
-# or, with ShellCheck and shfmt
-mise use -g github:radiosilence/bash-ls-rs shellcheck shfmt
-# or
-cargo install --locked bash-ls-rs
-```
-
-Diagnostics need `shellcheck` on the `PATH` and formatting needs `shfmt`; the rest works without them. An editor starts the server with `bash-ls-rs start`, as it would `bash-language-server start`.
-
-It is for bash and POSIX sh. A zsh script is read as bash, which gets much of it right, and ShellCheck does not support it.
+## Editors
 
 ### Zed
 
 For shell inside other files, such as a workflow's `run:` or a mise task in TOML, install [zed-kakehashi](https://github.com/radiosilence/zed-kakehashi), which uses this server when it is installed.
 
-For shell scripts themselves, Zed runs a `bash-language-server` of its own. Its settings can put this server in its place:
-
-```json
-{
-  "lsp": {
-    "bash-language-server": {
-      "binary": { "path": "bash-ls-rs", "arguments": ["start"] }
-    }
-  },
-  "languages": {
-    "Shell Script": {
-      "inlay_hints": { "enabled": true },
-      "semantic_tokens": "combined"
-    }
-  }
-}
-```
+For shell scripts themselves, Zed runs a `bash-language-server` of its own. The settings in [Quick start](#quick-start) put this server in its place.
 
 Zed looks for the program on the `PATH` of your login shell. Give the path that `which bash-ls-rs` prints if it does not find it, or if a project has a file or folder called `bash-ls-rs` at its top, which Zed would take instead.
 
-Zed keeps the name `bash-language-server` in its menus; the version shown there tells the two apart. Parameter hints and colours by meaning are off in Zed by default, and the `languages` part turns them on.
+Zed keeps the name `bash-language-server` in its menus; the version shown there tells the two apart. Parameter hints and colours by meaning are off in Zed by default, and the `languages` part of those settings turns them on.
 
 To apply ShellCheck's fixes on save, add this to `Shell Script`. Quoting a variable can change what a script does, so look over what it changed:
 
