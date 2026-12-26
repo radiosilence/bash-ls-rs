@@ -4,6 +4,8 @@
 //! and functions that could own the name; then the uses of that declaration, leaving out those of
 //! an inner scope that declares the name again.
 
+use std::collections::HashSet;
+
 use tree_sitter::{Node, Point};
 
 use crate::declarations::{self, Kind};
@@ -342,17 +344,50 @@ pub fn uses(
     spans
 }
 
-/// Whether what is at `point` can run after something further down: in a function, or in a loop.
-pub fn runs_later(document: &Document, point: Point) -> bool {
-    const LATER: [&str; 4] = [
-        "function_definition",
-        "while_statement",
-        "for_statement",
-        "c_style_for_statement",
-    ];
-    document
-        .node_at(point)
-        .is_some_and(|node| syntax::ancestor(node, &LATER).is_some())
+pub struct Function<'d> {
+    pub name: &'d str,
+    pub span: Span,
+}
+
+/// The outermost function around `point`.
+pub fn function_around(document: &Document, point: Point) -> Option<Function<'_>> {
+    let function = syntax::ancestors(document.node_at(point)?)
+        .filter(|node| node.kind() == "function_definition")
+        .last()?;
+    Some(Function {
+        name: document.source(function.named_child(0)?),
+        span: Span::of(function),
+    })
+}
+
+/// The commands that may run above a place in a script: those called outside functions up to it,
+/// and those that a function among them calls. A script without a place is read to its end.
+pub fn called_above<'d>(scripts: &[(&'d Document, Option<Point>)]) -> HashSet<&'d str> {
+    let mut called = HashSet::new();
+    let mut in_functions = Vec::new();
+    for (document, until) in scripts {
+        for command in syntax::descendants(document.root(), &["command_name"], Point::default()) {
+            let start = command.start_position();
+            match function_around(document, start) {
+                Some(function) => in_functions.push((function.name, document.source(command))),
+                None if until.is_none_or(|until| start < until) => {
+                    called.insert(document.source(command));
+                }
+                None => {}
+            }
+        }
+    }
+    loop {
+        let before = called.len();
+        for (function, command) in &in_functions {
+            if called.contains(function) {
+                called.insert(command);
+            }
+        }
+        if called.len() == before {
+            return called;
+        }
+    }
 }
 
 /// Every use of a word in the script, whatever it means there.

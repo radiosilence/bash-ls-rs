@@ -17,9 +17,55 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::client::{self, Client, uri};
 use serde_json::{Map, Value, json};
 
-/// Answers that are not bash-language-server's on purpose: the recording, the method, the place,
-/// and the reason.
-const DIFFERENCES: &[(&str, &str, &str, &str)] = &[];
+const LATER: &str = "the function above the declaration calls it";
+const SOURCED: &str = "the script it sources uses the variable";
+
+/// Answers that are not bash-language-server's on purpose: the recordings it is in, the script,
+/// the method, the place, and the reason.
+const DIFFERENCES: &[(&[&str], &str, &str, &str, &str)] = &[
+    (
+        &["scripts"],
+        "forward-definitions-1e08d1769911.sh",
+        "textDocument/rename",
+        "3:9",
+        LATER,
+    ),
+    (
+        &["scripts"],
+        "forward-definitions-d7cce834cb05.sh",
+        "textDocument/rename",
+        "3:0",
+        LATER,
+    ),
+    (
+        &["scripts"],
+        "forward-definitions-d7cce834cb05.sh",
+        "textDocument/rename",
+        "4:0",
+        LATER,
+    ),
+    (
+        &["fixtures", "fixtures-sharing"],
+        "renaming.sh",
+        "textDocument/rename",
+        "137:0",
+        LATER,
+    ),
+    (
+        &["fixtures"],
+        "renaming.sh",
+        "textDocument/rename",
+        "101:0",
+        SOURCED,
+    ),
+    (
+        &["fixtures"],
+        "renaming.sh",
+        "textDocument/rename",
+        "102:0",
+        SOURCED,
+    ),
+];
 
 const METHODS: [&str; 5] = [
     "textDocument/hover",
@@ -213,21 +259,6 @@ fn without_places(answers: BTreeMap<String, Answers>) -> BTreeMap<String, Answer
         .collect()
 }
 
-fn has_every_edit(ours: &str, theirs: &str) -> bool {
-    let edits = |answer: &str| -> BTreeSet<String> {
-        // Taking out where names are declared leaves a stray quote at the end.
-        let answer: Value = serde_json::from_str(answer.trim_end_matches('"')).unwrap();
-        let changes = answer["changes"].as_object().cloned().unwrap_or_default();
-        (changes.iter())
-            .flat_map(|(script, edits)| {
-                let edits = edits.as_array().unwrap().iter();
-                edits.map(move |edit| format!("{script} {edit}"))
-            })
-            .collect()
-    };
-    edits(ours).is_superset(&edits(theirs))
-}
-
 fn check(name: &str, answers: &BTreeMap<String, Answers>) {
     let path = folder("reference").join(name).with_extension("json");
     if std::env::var_os("BASH_LS_RS_RECORD").is_some() {
@@ -245,7 +276,7 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
     });
     let mut expected: BTreeSet<_> = DIFFERENCES
         .iter()
-        .filter(|(script, ..)| reference.keys().any(|(name, ..)| name == script))
+        .filter(|(recordings, ..)| recordings.contains(&name))
         .collect();
     let mut wrong = Vec::new();
     let places: BTreeSet<_> = reference.keys().chain(answers.keys()).collect();
@@ -255,17 +286,9 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
             continue;
         }
         let (script, method, at) = place;
-        // Renaming also reaches uses above the declaration that run later, and sourced scripts.
-        if *method == "textDocument/rename"
-            && let (Some(theirs), Some(ours)) = (theirs, ours)
-            && has_every_edit(ours, theirs)
-        {
-            continue;
-        }
-        if let Some(known) = DIFFERENCES
-            .iter()
-            .find(|known| (known.0, known.1, known.2) == (script, method, at))
-        {
+        if let Some(known) = DIFFERENCES.iter().find(|known| {
+            known.0.contains(&name) && (known.1, known.2, known.3) == (script, method, at)
+        }) {
             expected.remove(known);
             continue;
         }

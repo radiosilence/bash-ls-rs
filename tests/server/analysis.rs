@@ -509,46 +509,80 @@ fn references_include_what_is_above_the_declaration() {
     assert_eq!(callers.as_array().unwrap().len(), 2);
 }
 
+/// What renaming the name at a place in `main.sh` edits in each script.
+fn renamed(scripts: &[(&str, &str)], line: usize, character: usize) -> Vec<Vec<String>> {
+    let mut project = Project::new(scripts);
+    let edit = project.ask(
+        "textDocument/rename",
+        "main.sh",
+        json!({ "position": { "line": line, "character": character }, "newName": "other" }),
+    );
+    let edits = scripts.iter().map(|(name, _)| {
+        let edits = &edit["changes"][project.uri(name)];
+        let mut edits = if edits.is_null() {
+            Vec::new()
+        } else {
+            places(edits)
+        };
+        edits.sort();
+        edits
+    });
+    edits.collect()
+}
+
 #[test]
-fn renaming_reaches_what_is_above_the_declaration_and_what_is_sourced() {
-    let mut project = Project::new(&[
+fn renaming_reaches_uses_that_run_after_the_declaration() {
+    let scripts = [
         (
             "main.sh",
             "main() {\n  helper\n}\nhelper() { :; }\n. ./lib.sh\nmain\n",
         ),
         ("lib.sh", "helper\nf() { local helper=1; }\n"),
-    ]);
-    let rename = |project: &mut Project, line: usize, character: usize| {
-        let edit = project.ask(
-            "textDocument/rename",
-            "main.sh",
-            json!({ "position": { "line": line, "character": character }, "newName": "other" }),
-        );
-        ["main.sh", "lib.sh"].map(|name| {
-            let edits = &edit["changes"][project.uri(name)];
-            let mut edits = if edits.is_null() {
-                Vec::new()
-            } else {
-                places(edits)
-            };
-            edits.sort();
-            edits
-        })
-    };
+    ];
     for (line, character) in [(3, 1), (1, 3)] {
-        let [main, lib] = rename(&mut project, line, character);
-        assert_eq!(main, ["1:2-1:8", "3:0-3:6"]);
-        assert_eq!(lib, ["0:0-0:6"]);
+        let edits = renamed(&scripts, line, character);
+        assert_eq!(edits, [vec!["1:2-1:8", "3:0-3:6"], vec!["0:0-0:6"]]);
     }
+    // Sourced by a function.
+    let edits = renamed(
+        &[
+            ("main.sh", "x() { :; }\nmain() { . ./lib.sh; }\nmain\n"),
+            ("lib.sh", "x\n"),
+        ],
+        0,
+        0,
+    );
+    assert_eq!(edits, [vec!["0:0-0:1"], vec!["0:0-0:1"]]);
+}
 
-    // The first `ls` of each runs the program.
-    let mut project = Project::new(&[
-        ("main.sh", "ls\n. ./lib.sh\nf() { ls; }\nls() { :; }\nls\n"),
-        ("lib.sh", "ls\ng() { ls; }\n"),
-    ]);
-    let [main, lib] = rename(&mut project, 3, 0);
-    assert_eq!(main, ["2:6-2:8", "3:0-3:2", "4:0-4:2"]);
-    assert_eq!(lib, ["1:6-1:8"]);
+#[test]
+fn renaming_leaves_uses_that_may_run_before_the_declaration() {
+    // The program `ls` runs at the start, in the loop, and through `early`.
+    let main = "ls\n. ./lib.sh\nfor d in /; do ls; done\ninner() { ls; }\nearly() { inner; }\nearly\nf() { ls; }\nls() { :; }\nls\n";
+    let edits = renamed(&[("main.sh", main), ("lib.sh", "ls\ng() { ls; }\n")], 7, 0);
+    assert_eq!(
+        edits,
+        [vec!["6:6-6:8", "7:0-7:2", "8:0-8:2"], vec!["1:6-1:8"]]
+    );
+
+    // A default from the environment, and a use in the function that then sets the variable.
+    let edits = renamed(&[("main.sh", "port=${port:-1}\necho $port\n")], 1, 7);
+    assert_eq!(edits, [["0:0-0:4", "1:6-1:10"]]);
+    let main = "main() {\n  echo $mode\n  mode=2\n  echo $mode\n}\nmain\n";
+    let edits = renamed(&[("main.sh", main)], 2, 3);
+    assert_eq!(edits, [["2:2-2:6", "3:8-3:12"]]);
+
+    // The library prints the variable of whichever script sources it.
+    let edits = renamed(
+        &[
+            ("main.sh", "prefix=one\n. ./log.sh\nlog\n"),
+            ("two.sh", "prefix=two\n. ./log.sh\nlog\n"),
+            ("log.sh", "log() { echo $prefix; }\n"),
+        ],
+        0,
+        1,
+    );
+    assert_eq!(edits, [vec!["0:0-0:6"], vec![], vec![]]);
 }
 
 #[test]
