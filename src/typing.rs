@@ -56,6 +56,8 @@ struct Frame {
     word: Option<usize>,
     /// `$` for `$'…'`, in which a backslash escapes.
     quote: Option<char>,
+    /// Whether the next word is what `<<<` gives.
+    is_said: bool,
     /// How many `case`s, or parentheses of arithmetic, are open.
     open: usize,
     /// Whether the next word is a file, after `>`.
@@ -71,6 +73,7 @@ impl Frame {
             word: None,
             quote: None,
             open: 0,
+            is_said: false,
             redirects: false,
         }
     }
@@ -80,7 +83,8 @@ impl Frame {
             return;
         };
         let word = &line[start..at];
-        if std::mem::take(&mut self.redirects) {
+        let is_said = std::mem::take(&mut self.is_said);
+        if std::mem::take(&mut self.redirects) || is_said {
             return;
         }
         let is_first = self.words.is_empty();
@@ -100,11 +104,23 @@ impl Frame {
         }
     }
 
+    /// Whether `((` at `at` would be arithmetic: as a command, or after `for`.
+    fn begins_arithmetic(&self, line: &str, at: usize) -> bool {
+        let word = self.word.map(|start| &line[start..at]);
+        let is_loop = |word: &str| word == "for" || word == "select";
+        match &self.words[..] {
+            [] => word.is_none_or(|word| LEADING.contains(&word) || is_loop(word)),
+            [only] => word.is_none() && is_loop(only),
+            _ => false,
+        }
+    }
+
     /// Begins another command.
     fn end_command(&mut self) {
         self.word = None;
         self.words.clear();
         self.redirects = false;
+        self.is_said = false;
     }
 }
 
@@ -131,9 +147,14 @@ pub fn at(document: &Document, point: Point) -> Option<Typing> {
     let mut first = point.row;
     let mut is_text = false;
     loop {
+        // A here-document's node begins at the first of it that is not blank.
+        let (row, line) = (first..)
+            .map_while(|row| Some((row, document.line(row)?)))
+            .find(|(_, line)| !line.trim().is_empty())
+            .unwrap_or((first, ""));
         let start = Point {
-            row: first,
-            column: 0,
+            row,
+            column: line.len() - line.trim_start().len(),
         };
         let begins = document.node_at(start);
         let around = begins
@@ -142,7 +163,8 @@ pub fn at(document: &Document, point: Point) -> Option<Typing> {
         let mut from = first;
         for node in around {
             match node.kind() {
-                "heredoc_body" => {
+                // The last lines of a here-document are not in its body if they are blank.
+                kind if kind == "heredoc_body" || kind == "heredoc_end" && row > first => {
                     let begins = node.parent().map(syntax::children).unwrap_or_default();
                     let is_raw = (begins.iter())
                         .filter(|part| part.kind() == "heredoc_start")
@@ -324,7 +346,8 @@ fn read(line: &str, is_text: bool) -> Option<Typing> {
                     }
                 }
             },
-            // `2>&1` and `&>file` end no command.
+            // `2>&1`, `&>file` and `>|file` end no command.
+            '|' if line[..at].ends_with('>') && !line[..at].ends_with("\\>") => {}
             '&' if rest.starts_with('>') || line[..at].ends_with('>') => {}
             ';' | '&' | '|' => {
                 frame.end_word(line, at);
@@ -336,7 +359,9 @@ fn read(line: &str, is_text: bool) -> Option<Typing> {
             {
                 frames.push(Frame::new(Kind::Array, at + 1));
             }
-            '(' if rest.starts_with('(') => {
+            // `((` in a pattern only groups.
+            '(' if rest.starts_with('(') && frame.begins_arithmetic(line, at) => {
+                frame.end_word(line, at);
                 characters.next();
                 frames.push(Frame::new(Kind::Arithmetic, at + 2));
             }
@@ -357,12 +382,21 @@ fn read(line: &str, is_text: bool) -> Option<Typing> {
                 frame.word = None;
                 frames.push(Frame::new(Kind::Commands, at + 1));
             }
-            ')' if depth > 1 && (frame.kind == Kind::Array || frame.open == 0) => {
-                frames.pop();
+            ')' => {
+                frame.end_word(line, at);
+                if depth > 1 && (frame.kind == Kind::Array || frame.open == 0) {
+                    frames.pop();
+                } else {
+                    // After a pattern of a `case`.
+                    frame.end_command();
+                }
             }
-            // After a pattern of a `case`.
-            ')' => frame.end_command(),
-            '<' if rest.starts_with('<') && !rest.starts_with("<<") => {
+            '<' if rest.starts_with("<<") => {
+                frame.end_word(line, at);
+                characters.nth(1);
+                frame.is_said = true;
+            }
+            '<' if rest.starts_with('<') => {
                 frame.end_word(line, at);
                 let after = rest[1..].trim_start_matches('-').trim_start_matches(' ');
                 let length = after
@@ -370,6 +404,9 @@ fn read(line: &str, is_text: bool) -> Option<Typing> {
                     .unwrap_or(after.len());
                 documents.push(after[..length].trim_matches(['"', '\'', '\\']));
                 let past = line.len() - after.len() + length;
+                if past == line.len() {
+                    return None;
+                }
                 while characters.next_if(|(next, _)| *next < past).is_some() {}
             }
             '<' | '>' => {
@@ -430,6 +467,9 @@ fn read(line: &str, is_text: bool) -> Option<Typing> {
         return variable(Place::Variable);
     }
     if is_text && frames.is_empty() {
+        return None;
+    }
+    if frame.is_said {
         return None;
     }
     let is_command = frame.words.is_empty() && frame.kind != Kind::Array && !frame.redirects;
@@ -506,6 +546,13 @@ mod tests {
             "case $a in (b) ",
             "x=$(case $a in b) ",
             "time -p ",
+            "echo \\>| ",
+            "for((i=0;i<2;i++)); do ",
+            "if((a)); then ",
+            "x=\"$(case $a in b) c;; esac)\"; ",
+            "[[ $a =~ ^((a|b)c)$ ]] && ",
+            "a <<< \"$(b)\"; ",
+            "x=$(\n  a <<< \"$b\"\n  ",
             "printf $'it\\'s' | ",
             "# a \\\n",
             "echo \\\\\n",
@@ -559,11 +606,18 @@ mod tests {
             "echo \"${1:-$na",
             "echo ${x#$na",
             "echo ${a[$na",
+            "cat <<< $na",
+            "cat <<< \"$na",
+            "cat <<E\n\n  it's $na▮\nE\n",
         ] {
             assert_eq!(typed(line), Some((Place::Variable, "na".into())), "{line}");
         }
         for line in [
             "((na",
+            "for((na",
+            "for ((na",
+            "if((a>na",
+            "while((na",
             "echo $((1 + na",
             "echo $(( (a + (b * c)) + na",
             "echo ${a[na",
@@ -603,6 +657,16 @@ mod tests {
             "echo \"hello wor",
             "cat <<E\ngi▮\nE\n",
             "cat <<'E'\n$na▮\nE\n",
+            "cat <<'E'\n  $na▮\nE\n",
+            "cat <<E\n  gi▮\nE\n",
+            "cat <<E\n\n  a gi▮\nE\n",
+            "f() {\n  cat <<E\n  a gi▮\nE\n}\n",
+            "cat <<gi",
+            "cat <<E\na\n▮\nE\n",
+            "cat <<E\n  \n▮\n\nE\n",
+            "cat <<'gi'",
+            "cat <<-",
+            "cat <<< gi",
             "echo ${a:-gi",
             "echo \"a\nb gi▮\"",
         ] {

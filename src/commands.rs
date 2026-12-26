@@ -72,7 +72,7 @@ const FOLDERS: [&str; 4] = ["cd", "mkdir", "pushd", "rmdir"];
 
 /// Commands that run another and are not described as such: how many arguments come before it, and
 /// which options have a value.
-const RUNS: [(&str, usize, &[&str]); 12] = [
+const RUNS: [(&str, usize, &[&str]); 13] = [
     ("caffeinate", 0, &["-t", "-w"]),
     ("chronic", 0, &[]),
     ("doas", 0, &["-C", "-u"]),
@@ -81,10 +81,73 @@ const RUNS: [(&str, usize, &[&str]); 12] = [
     ("nohup", 0, &[]),
     ("setsid", 0, &[]),
     ("stdbuf", 0, &["-e", "-i", "-o"]),
-    ("strace", 0, &["-e", "-o", "-p", "-s", "-u"]),
+    ("strace", 0, &["-E", "-P", "-e", "-o", "-p", "-s", "-u"]),
     ("time", 0, &["-f", "-o"]),
     ("timeout", 1, &["-k", "-s", "--kill-after", "--signal"]),
     ("watch", 0, &["-n", "--interval"]),
+    (
+        "xargs",
+        0,
+        &[
+            "-E",
+            "-I",
+            "-J",
+            "-L",
+            "-P",
+            "-R",
+            "-S",
+            "-a",
+            "-d",
+            "-n",
+            "-s",
+            "--arg-file",
+            "--delimiter",
+            "--max-args",
+            "--max-chars",
+            "--max-procs",
+        ],
+    ),
+];
+
+/// Commands whose first argument is as likely a file as one of their subcommands.
+const EITHER: [&str; 6] = ["bun", "croc", "glow", "kitty", "sed", "tsx"];
+
+/// What `find` looks for, which its description leaves out.
+const FIND: [(&str, &str); 25] = [
+    ("-name", "Files whose name matches a pattern"),
+    (
+        "-iname",
+        "Files whose name matches a pattern in either case",
+    ),
+    ("-path", "Files whose path matches a pattern"),
+    (
+        "-ipath",
+        "Files whose path matches a pattern in either case",
+    ),
+    ("-regex", "Files whose path matches a regular expression"),
+    ("-type", "Files of a kind, such as f or d"),
+    ("-size", "Files of a size"),
+    ("-empty", "Empty files and folders"),
+    ("-mtime", "Files changed so many days ago"),
+    ("-mmin", "Files changed so many minutes ago"),
+    ("-newer", "Files changed after another"),
+    ("-perm", "Files with these permissions"),
+    ("-user", "Files that belong to a user"),
+    ("-group", "Files that belong to a group"),
+    ("-maxdepth", "Go no deeper than this"),
+    ("-mindepth", "Leave out what is less deep than this"),
+    ("-not", "Files that do not match what follows"),
+    ("-prune", "Do not go into this folder"),
+    ("-print", "Write the path of each"),
+    (
+        "-print0",
+        "Write the path of each, ended by a null character",
+    ),
+    ("-delete", "Delete each"),
+    ("-exec", "Run a command on each"),
+    ("-execdir", "Run a command on each, from its folder"),
+    ("-ok", "Run a command on each, asking first"),
+    ("-ls", "Describe each"),
 ];
 
 /// Commands that are told the names of others.
@@ -142,7 +205,7 @@ impl Commands {
                 for (at, word) in rest.iter().enumerate() {
                     if std::mem::take(&mut has_value) {
                     } else if word.starts_with('-') {
-                        has_value = valued.contains(&&**word);
+                        has_value = takes_next(valued, word);
                     } else if before > 0 {
                         before -= 1;
                     } else {
@@ -179,11 +242,7 @@ impl Commands {
                 if !only_arguments && word.len() > 1 && word.starts_with('-') {
                     // `--name=value` brings its own.
                     if !word.contains('=') {
-                        // In `-xf`, a value is for the last.
-                        let last = word.chars().next_back().map(|last| format!("-{last}"));
-                        let bundled = last.filter(|_| !word.starts_with("--"));
-                        let known = flag(&path, word)
-                            .or_else(|| bundled.and_then(|last| flag(&path, &last)));
+                        let known = flag(&path, word).or_else(|| bundled(&path, word));
                         waiting = known.map_or(&[], |flag| &flag.arguments);
                         is_known &= known.is_some();
                     }
@@ -221,6 +280,10 @@ impl Commands {
             }
             if typed.starts_with('-') && !only_arguments {
                 let mut found = Vec::new();
+                if name == "find" {
+                    let tests = FIND.iter().filter(|(test, _)| test.starts_with(typed));
+                    found.extend(tests.map(|(test, said)| ((*test).into(), (*said).into())));
+                }
                 for (depth, command) in path.iter().rev().enumerate() {
                     let flags = command.flags.iter();
                     for flag in flags.filter(|flag| depth == 0 || flag.inherited == 1) {
@@ -243,7 +306,8 @@ impl Commands {
                     found.extend(names.map(|name| (name.clone(), child.said.clone())));
                 }
             }
-            let is_subcommand = given == 0 && is_known && !here.subcommands.is_empty();
+            let is_subcommand =
+                given == 0 && is_known && !here.subcommands.is_empty() && !EITHER.contains(&name);
             let next = match here.argument(given) {
                 Some(argument) => argument.wanted(typed, found),
                 None => Next::Words {
@@ -311,6 +375,32 @@ fn flag<'c>(path: &[&'c Command], name: &str) -> Option<&'c Flag> {
     })
 }
 
+/// Of options written as one, as in `-xf`, the last, unless one before it has the rest as its value.
+fn bundled<'c>(path: &[&'c Command], word: &str) -> Option<&'c Flag> {
+    let letters = word
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))?;
+    let mut letters = letters.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let known = flag(path, &format!("-{letter}"));
+        let is_last = letters.peek().is_none();
+        if is_last || known.is_some_and(|flag| !flag.arguments.is_empty()) {
+            return known.filter(|_| is_last);
+        }
+    }
+    None
+}
+
+/// Whether the word after `word` is the value of an option, where `valued` are those that have one.
+fn takes_next(valued: &[&str], word: &str) -> bool {
+    if valued.contains(&word) || word.starts_with("--") {
+        return valued.contains(&word);
+    }
+    let is_valued = |letter: char| valued.contains(&&*format!("-{letter}"));
+    word.find(is_valued)
+        .is_some_and(|at| word[at..].chars().nth(1).is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +439,8 @@ mod tests {
         assert!(has("git archive --format t", "tar"));
         assert!(has("git archive --format=t", "tar"));
         assert!(!has("git commit -- --am", "--amend"));
+        assert!(has("git commit -am message --am", "--amend"));
+        assert!(has("find . -na", "-name"));
     }
 
     #[test]
@@ -361,6 +453,8 @@ mod tests {
             "python3 a",
             "touch a",
             "tar -xf a",
+            "sed -i s/a/b/ a",
+            "bun a",
         ] {
             let files = wanted(line).unwrap().1;
             assert!(matches!(files, Files::Any | Files::Perhaps), "{line}");
@@ -380,6 +474,13 @@ mod tests {
             "sudo nice gi",
             "find . -exec gi",
             "which gi",
+            "xargs -d , gi",
+            "xargs -dn gi",
+            "xargs -0n 1 gi",
+            "xargs --replace gi",
+            "sudo -Eu root gi",
+            "xargs -d, gi",
+            "xargs --max-args 1 gi",
         ] {
             assert_eq!(wanted(line).unwrap().0, ["a command"], "{line}");
         }
