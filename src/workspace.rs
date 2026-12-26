@@ -381,14 +381,9 @@ impl Workspace {
         };
         let found = find(false).or_else(|| above.then(|| find(true)).flatten());
         if !above {
-            let (declaring, start) = found.or_else(|| find(true))?;
+            // From a use above the declaration there is none to go by, and every use is renamed.
+            let (declaring, start) = found?;
             let later = self.called_later(&declaring, target);
-            // From a use above the declaration, only if renaming the declaration reaches it.
-            if find(false).is_none()
-                && !(declaring == *uri && later.contains(&document.range(target.span)))
-            {
-                return None;
-            }
             let (declaring, mut own) = in_script(&declaring, Some(start), None)?;
             own.extend(later);
             let linked = self.linked_to(&declaring);
@@ -515,7 +510,12 @@ pub fn is_variable(document: &Document, point: Point) -> bool {
 }
 
 fn read(uri: &Url) -> Option<Document> {
-    let text = std::fs::read(uri.to_file_path().ok()?).ok()?;
+    let path = uri.to_file_path().ok()?;
+    // Reading `/dev/stdin` or a pipe would wait, the first on what the editor sends.
+    if !path.is_file() {
+        return None;
+    }
+    let text = std::fs::read(path).ok()?;
     Some(Document::new(String::from_utf8_lossy(&text).into_owned()))
 }
 

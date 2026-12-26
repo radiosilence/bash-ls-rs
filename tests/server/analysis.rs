@@ -530,6 +530,13 @@ fn renamed(scripts: &[(&str, &str)], line: usize, character: usize) -> Vec<Vec<S
     edits.collect()
 }
 
+#[cfg(unix)]
+#[test]
+fn a_sourced_device_is_not_read() {
+    let edits = renamed(&[("main.sh", ". /dev/stdin\nf() { :; }\nf\n")], 1, 0);
+    assert_eq!(edits, [["1:0-1:1", "2:0-2:1"]]);
+}
+
 #[test]
 fn renaming_a_function_reaches_those_above_that_call_it() {
     let main = "main() {\n  helper\n}\n# main\nhelper() { :; }\nmain\n";
@@ -537,6 +544,13 @@ fn renaming_a_function_reaches_those_above_that_call_it() {
         let edits = renamed(&[("main.sh", main)], line, character);
         assert_eq!(edits, [["1:2-1:8", "4:0-4:6"]]);
     }
+}
+
+#[test]
+fn renaming_from_a_call_above_the_function_reaches_every_call() {
+    let main = "end() { h; }\ntrap end EXIT\nmain() { h; }\nh() { :; }\nmain\n";
+    let edits = renamed(&[("main.sh", main)], 2, 9);
+    assert_eq!(edits, [["0:8-0:9", "2:9-2:10", "3:0-3:1"]]);
 }
 
 #[test]
