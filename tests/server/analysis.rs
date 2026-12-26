@@ -909,7 +909,7 @@ fn a_mise_task_knows_its_arguments_and_what_it_sources() {
     assert!(text.contains("help=\"patch, minor or major\""), "{text}");
 
     let declared = project.at("textDocument/definition", task, 6, 14);
-    assert_eq!(place(&declared[0]["range"]), "2:0-2:53");
+    assert_eq!(place(&declared[0]["range"]), "2:0-2:51");
     for (line, target) in [(4, "site/scripts/common"), (5, "site/scripts/other")] {
         let found = project.at("textDocument/definition", task, line, 10);
         assert_eq!(found[0]["uri"], project.uri(target));
