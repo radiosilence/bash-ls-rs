@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- **Subcommands, options and their values are completed for 700 commands**, such as `git checkout` and `docker compose up`, without bash-completion and without running anything.
+- **Files are completed** where a command takes them, after `>` and in assignments.
+
+### Changed
+
+- **Completion offers what fits.** Only variables after `$`, only commands where one goes, nothing in comments and prose, and what your scripts declare first.
+
+### Internal
+
+- **The README has a quick start near the top.**
+
 ## 0.3.0
 
 ### Added
