@@ -1,6 +1,8 @@
 //! What a variable can hold, where that can be told from the scripts: from everything that sets
 //! it, from the arguments its function is called with, or from the choices of a mise task.
 
+use std::collections::HashMap;
+
 use lsp_types::{Position, Url};
 use tree_sitter::{Node, Point};
 
@@ -63,8 +65,15 @@ pub fn of(workspace: &Workspace, uri: &Url, position: Position) -> Option<Vec<St
     // Last, as these read every script it runs with from end to end.
     let related = workspace.related(uri);
     let mut documents = related.iter().filter_map(|uri| workspace.document(uri));
-    (!documents.any(|document| sets_by_name(document, &word) || is_shared(document, &word)))
-        .then_some(distinct)
+    let (mut declares, mut shares) = (false, false);
+    let sets = documents.any(|document| {
+        let (declared, shared) = in_functions(document, &word);
+        declares |= declared;
+        shares |= shared;
+        sets_by_name(document, &word)
+    });
+    // One that a function shares may be the local one of whatever calls it, and set there.
+    (!sets && !(declares && shares)).then_some(distinct)
 }
 
 /// Whether a command that takes the names of variables is given this one, so sets it unseen.
@@ -106,55 +115,58 @@ fn sets_by_name(document: &Document, name: &str) -> bool {
     sets
 }
 
-/// Whether a function uses a variable that is not its own. It may then be the local one of whatever
-/// calls it, and set there or read from there.
-fn is_shared(document: &Document, name: &str) -> bool {
-    let mut declares = false;
-    let mut shares = false;
-    let mut in_functions: Vec<(usize, bool)> = Vec::new();
-    syntax::walk(document.root(), |node, _| {
-        if node.kind() == "variable_name"
+/// Whether some function declares a variable its own, and whether some function uses it without.
+fn in_functions(document: &Document, name: &str) -> (bool, bool) {
+    let mut found: HashMap<usize, bool> = HashMap::new();
+    syntax::walk(document.root(), |node, function| {
+        if let Some(function) = function
+            && node.kind() == "variable_name"
             && document.source(node) == name
-            && let Some(function) = syntax::ancestor(node, &["function_definition"])
         {
-            let declared = syntax::ancestor(node, &["declaration_command"]).is_some_and(|at| {
-                ["local", "declare", "typeset"]
-                    .iter()
-                    .any(|word| document.source(at).starts_with(word))
+            let declaration = node.parent().and_then(|parent| match parent.kind() {
+                "variable_assignment" if parent.child_by_field_name("name") == Some(node) => {
+                    parent.parent()
+                }
+                _ => Some(parent),
             });
-            match in_functions.iter_mut().find(|(id, _)| *id == function.id()) {
-                Some((_, is_own)) => *is_own |= declared,
-                None => in_functions.push((function.id(), declared)),
-            }
+            let is_declared = declaration.is_some_and(|at| {
+                at.kind() == "declaration_command"
+                    && ["local", "declare", "typeset"]
+                        .iter()
+                        .any(|word| document.source(at).starts_with(word))
+            });
+            *found.entry(function.id()).or_default() |= is_declared;
         }
         true
     });
-    for (_, is_own) in in_functions {
-        declares |= is_own;
-        shares |= !is_own;
-    }
-    declares && shares
+    let declares = found.values().any(|declared| *declared);
+    (declares, found.values().any(|declared| !declared))
 }
 
-/// Whether something runs a function other than by its name, as `retry name` or `"$@"` does.
+/// Whether something may run a function other than by its name, as `retry name`, `"$@"` or
+/// `PROMPT_COMMAND=name` does.
 fn is_passed_on(document: &Document, name: &str) -> bool {
-    let mut passed = false;
+    let times = |text: &str| {
+        text.split(|character: char| !(character.is_alphanumeric() || "_-.:".contains(character)))
+            .filter(|word| *word == name)
+            .count()
+    };
+    let mut plain = 0;
+    let mut builds = false;
     syntax::walk(document.root(), |node, _| {
-        if node.kind() == "command" {
-            let called = node.child_by_field_name("name");
-            passed |= called.is_some_and(|called| document.source(called).contains(['$', '`']))
-                || functions::arguments(node).into_iter().any(|argument| {
-                    document
-                        .source(argument)
-                        .split(|character: char| {
-                            !(character.is_alphanumeric() || "_-.:".contains(character))
-                        })
-                        .any(|word| word == name)
-                });
+        match node.kind() {
+            "command_name" if document.source(node) == name => plain += 1,
+            "command_name" => builds |= document.source(node).contains(['$', '`']),
+            "function_definition" => {
+                let named = node.child_by_field_name("name");
+                plain += usize::from(named.is_some_and(|named| document.source(named) == name));
+            }
+            "comment" => plain += times(document.source(node)),
+            _ => {}
         }
-        !passed
+        !builds
     });
-    passed
+    builds || times(document.text()) > plain
 }
 
 enum Write<'t> {

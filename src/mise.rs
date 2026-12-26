@@ -199,9 +199,16 @@ impl Tasks {
                 })
             };
             // Other languages have other comments.
-            self.complete &= !text
-                .lines()
-                .any(|line| line.contains("MISE") && tasks::marked(line, "MISE").is_none());
+            self.complete &= !text.lines().any(|line| {
+                ["//", "--", ";", "%"]
+                    .iter()
+                    .filter_map(|comment| line.trim_start().strip_prefix(comment))
+                    .any(|said| {
+                        said.trim_start()
+                            .trim_start_matches('[')
+                            .starts_with("MISE")
+                    })
+            });
             for alias in ["alias", "aliases"]
                 .into_iter()
                 .filter_map(setting)

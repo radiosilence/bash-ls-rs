@@ -431,7 +431,9 @@ fn always_runs(node: Node, body: Node) -> bool {
             | "concatenation" => true,
             _ => false,
         };
-        if !runs {
+        // With `&` it runs in a shell of its own.
+        let is_behind = at.next_sibling().is_some_and(|next| next.kind() == "&");
+        if !runs || is_behind {
             return false;
         }
         at = parent;
@@ -644,11 +646,12 @@ fn unknown(
         let meant = meant.entry(called).or_insert_with(|| {
             // `gprintf` is a program, so a builtin has to begin alike.
             let builtins = MISSPELT.into_iter().filter(|name| name[..1] == called[..1]);
+            let functions = defined.iter().map(String::as_str);
             // `apt_get` is no doubt named after `apt-get`, which is only missing here.
             let alike = |name: &str| name.replace(['-', '.', ':'], "_");
-            let functions =
-                (defined.iter().map(String::as_str)).filter(|name| alike(name) != alike(called));
-            closest(called, functions.chain(builtins)).filter(|_| !is_elsewhere(called))
+            closest(called, functions.chain(builtins))
+                .filter(|meant| alike(meant) != alike(called))
+                .filter(|_| !is_elsewhere(called))
         });
         let Some(meant) = *meant else {
             continue;
@@ -835,11 +838,10 @@ fn distance(from: &str, to: &str) -> usize {
 /// The edit that makes a script source `target` before `point`. It goes after the last script it
 /// sources there, or else below its header.
 pub fn source_line(
-    document: &Document,
+    place: &Place,
     uri: &Url,
     target: &Url,
     is_bash: bool,
-    point: Point,
 ) -> Option<(Span, String)> {
     let path = relative(uri, target);
     let is_plain = |character: char| character.is_alphanumeric() || "_./-+@%:,".contains(character);
@@ -851,6 +853,19 @@ pub fn source_line(
     } else {
         format!(". \"$(dirname \"$0\")/{path}\"")
     };
+    let Place { at, before, after } = place;
+    Some((*at, format!("{before}{line}{after}")))
+}
+
+/// Where a line that sources something goes, and what sets it apart there.
+pub struct Place {
+    at: Span,
+    before: &'static str,
+    after: &'static str,
+}
+
+/// Where to source what the command at `point` needs.
+pub fn place(document: &Document, point: Point) -> Option<Place> {
     let top = syntax::named_children(document.root());
     let before: Vec<Node> = top
         .iter()
@@ -869,7 +884,11 @@ pub fn source_line(
         .rfind(|node| runs(node, &["source", "."]))
         .map(|node| node.end_position().row);
     if let Some(row) = beside {
-        return Some((end_of(document, row), format!("\n{line}")));
+        return Some(Place {
+            at: end_of(document, row),
+            before: "\n",
+            after: "",
+        });
     }
     let row = before
         .iter()
@@ -900,7 +919,11 @@ pub fn source_line(
         .line(row + 1)
         .is_none_or(|line| line.trim().is_empty());
     let after = if is_spaced { "" } else { "\n" };
-    Some((end_of(document, row), format!("\n\n{line}{after}")))
+    Some(Place {
+        at: end_of(document, row),
+        before: "\n\n",
+        after,
+    })
 }
 
 /// The last row of `rows` that tells ShellCheck something. Above the first command that goes for the
@@ -921,7 +944,15 @@ fn changes_folder(statement: Node, document: &Document) -> bool {
         changes |= node.kind() == "command"
             && functions::command_name(node)
                 .is_some_and(|name| matches!(document.source(name), "cd" | "pushd" | "popd"));
+        // In these it is only for a while, or for later.
         !changes
+            && !matches!(
+                node.kind(),
+                "command_substitution"
+                    | "process_substitution"
+                    | "subshell"
+                    | "function_definition"
+            )
     });
     changes
 }
@@ -965,10 +996,11 @@ pub fn suggestions(
     if is_taken || !is_ordinary(called) {
         return Vec::new();
     }
+    let place = place(document, command.start_position());
     let holders = libraries(workspace, uri, is_bash, |name| name == called).into_iter();
     let mut fixes: Vec<(String, Edits)> = holders
         .filter_map(|(holder, _)| {
-            let edit = source_line(document, uri, holder, is_bash, command.start_position())?;
+            let edit = source_line(place.as_ref()?, uri, holder, is_bash)?;
             Some((format!("Source {}", relative(uri, holder)), vec![edit]))
         })
         .collect();

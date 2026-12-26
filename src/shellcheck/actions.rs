@@ -137,7 +137,10 @@ pub fn fix_all(
             document
                 .node_at(document.point(new.range.start))
                 .is_some_and(|node| {
-                    syntax::ancestors(node).all(|node| !document.source(node).starts_with('`'))
+                    syntax::ancestors(node).all(|node| {
+                        let said = document.source(node);
+                        !(said.starts_with('`') && said.contains("\\`"))
+                    })
                 })
         });
         if apart && is_placed {

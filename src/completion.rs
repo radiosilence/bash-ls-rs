@@ -277,11 +277,14 @@ fn unsourced(
     if !is_command || checks::is_hosted(uri) {
         return Vec::new();
     }
+    let Some(place) = checks::place(document, point) else {
+        return Vec::new();
+    };
     let mut found = Vec::new();
     for (library, symbol) in
         checks::libraries(workspace, uri, is_bash, |name| name.starts_with(word))
     {
-        if let Some((span, line)) = checks::source_line(document, uri, library, is_bash, point) {
+        if let Some((span, line)) = checks::source_line(&place, uri, library, is_bash) {
             found.push(CompletionItem {
                 detail: Some(format!("source {}", relative(uri, library))),
                 documentation: describe(workspace, uri, library, symbol)

@@ -127,6 +127,7 @@ fn an_argument_can_be_left_out_unless_the_function_asks_for_it() {
         "x && echo \"${2:?}\"",
         "x && return; echo \"${2:?}\"",
         "(echo \"${2:?}\")",
+        "echo \"${2:?}\" &",
         "[ $# -lt 2 ] && return; echo \"${2:?}\"",
         "set $1; echo \"${2:?}\"",
         "shift; echo \"${2:?}\"",
@@ -182,6 +183,7 @@ fn a_misspelt_command_is_reported_with_what_was_meant() {
         "export PATH=\"$PWD/bin:$PATH\"\nanounce",
         "gprintf x",
         "apt_get() { apt-get -y; }\napt_get",
+        "notify_send() { :; }\nnotify_end() { :; }\nnotify-send hi",
         "announced() { anounced; }\nannounced",
         "\"$x\"",
     ] {
@@ -292,20 +294,21 @@ fn everything_can_be_fixed_at_once() {
     let folder = TempDir::new().unwrap();
     let uri = uri(&folder.path().join("a.sh"));
     let mut client = Client::start(client::server(), Some(folder.path()), json!({}));
-    // ShellCheck misplaces its fixes in the last line.
-    let text = "#!/bin/sh\nread -r a b\necho $a\nrm $b\nrm `echo \\`ls $a\\``\n";
+    // ShellCheck misplaces its fixes for backticks in backticks. Of two that touch, one is left
+    // for the next time.
+    let text = "#!/bin/sh\nread -r a b\necho $a\nrm $b\nrm `echo \\`ls $a\\``\necho \"`ls $a`\"\n";
     client.open(&uri, text);
     while client.diagnostics(&uri, 1).len() < 2 {}
     let params = json!({
         "textDocument": { "uri": uri },
-        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 5, "character": 0 } },
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 6, "character": 0 } },
         "context": { "diagnostics": [], "only": ["source.fixAll"] },
     });
     let actions = client.request("textDocument/codeAction", params);
     assert_eq!(actions.as_array().unwrap().len(), 1, "{actions:#}");
     assert_eq!(
         apply(text, &actions[0]["edit"]["changes"][&uri]),
-        "#!/bin/sh\nread -r a b\necho \"$a\"\nrm \"$b\"\nrm `echo \\`ls $a\\``\n"
+        "#!/bin/sh\nread -r a b\necho \"$a\"\nrm \"$b\"\nrm `echo \\`ls $a\\``\necho \"$(ls $a)\"\n"
     );
 }
 
@@ -348,7 +351,7 @@ fn mise_tasks_are_known_by_name() {
         ("mise-tasks/all", text),
         (
             "mise-tasks/release",
-            "#!/usr/bin/env bash\n#MISE description=\"Ships it\"\n#USAGE flag \"-n --dry-run\"\n",
+            "#!/usr/bin/env bash\n#MISE description=\"Ships it\"\n#USAGE flag \"-n --dry-run\"\ncd \"$MISE_PROJECT_ROOT\"\n",
         ),
         (
             "mise.toml",
@@ -462,6 +465,7 @@ fn what_sets_a_variable_unseen_leaves_its_values_unsaid() {
         "eval \"$x\"",
         ". \"$x\"",
         "f() { local mode; g; }; g() { mode=slow; }",
+        "f() { local mode; g; }; g() { local copy=$mode; mode=slow; }",
     ] {
         let text = format!("#!/bin/bash\nmode=fast\n{sets}\necho \"$mode\"\n");
         let mut project = Project::new(&[("a.sh", &text)]);
@@ -516,7 +520,14 @@ fn what_goes_above_a_command_goes_below_what_shellcheck_is_told() {
 
 #[test]
 fn a_function_run_by_another_has_arguments_unseen() {
-    for runs in ["retry go slow", "\"$@\"", "trap 'go slow' EXIT"] {
+    for runs in [
+        "retry go slow",
+        "\"$@\"",
+        "trap 'go slow' EXIT",
+        "PROMPT_COMMAND='go slow'",
+        "export -f go",
+        "bash <<X\ngo slow\nX",
+    ] {
         let text =
             format!("#!/bin/bash\ngo() {{ local mode=$1; echo \"$mode\"; }}\ngo fast\n{runs}\n");
         let mut project = Project::new(&[("a.sh", &text)]);
@@ -560,6 +571,15 @@ fn a_source_line_goes_above_a_change_of_folder() {
         sourced.starts_with("#!/bin/bash\nset -e\n\nsource "),
         "{sourced}"
     );
+
+    // This changes none for what comes after it.
+    let text = "#!/bin/bash\nhere=$(cd \"$(dirname \"$0\")\" && pwd)\n. ./env.sh\nannounce hello\n";
+    let uri = project.uri("a.sh");
+    project.client.change(&uri, json!([{ "text": text }]));
+    let at = position(text, text.find("announce").unwrap() + 2);
+    let finding = json!({ "range": { "start": at, "end": at } });
+    let sourced = project.fixed("a.sh", text, &finding, "Source log.sh");
+    assert!(sourced.contains(". ./env.sh\nsource "), "{sourced}");
 }
 
 #[test]
@@ -600,4 +620,16 @@ fn a_search_that_stops_early_leaves_calls_alone() {
     client.open(&uri, text);
     client.diagnostics(&uri, 1);
     assert_eq!(client.diagnostics(&uri, 1), [Value::Null; 0]);
+}
+
+#[test]
+fn a_local_variable_that_a_sourced_function_sets_has_values_unsaid() {
+    let text = "#!/bin/bash\n. ./b.sh\nf() { local mode=fast; g; echo \"$mode\"; }\n";
+    let mut project = Project::new(&[("a.sh", text), ("b.sh", "g() { mode=slow; }\n")]);
+    let params = json!({
+        "textDocument": { "uri": project.uri("a.sh") },
+        "position": position(text, text.rfind("mode").unwrap() + 1),
+    });
+    let answer = project.client.request("textDocument/hover", params);
+    assert!(!answer.to_string().contains("Set to"), "{answer}");
 }
