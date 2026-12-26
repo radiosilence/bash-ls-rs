@@ -18,7 +18,6 @@ use crate::client::{self, Client, uri};
 use serde_json::{Map, Value, json};
 
 const LATER: &str = "the function above the declaration calls it";
-const SOURCED: &str = "the script it sources uses the variable";
 
 /// Answers that are not bash-language-server's on purpose: the recordings it is in, the script,
 /// the method, the place, and the reason.
@@ -31,39 +30,11 @@ const DIFFERENCES: &[(&[&str], &str, &str, &str, &str)] = &[
         LATER,
     ),
     (
-        &["scripts"],
-        "forward-definitions-d7cce834cb05.sh",
-        "textDocument/rename",
-        "3:0",
-        LATER,
-    ),
-    (
-        &["scripts"],
-        "forward-definitions-d7cce834cb05.sh",
-        "textDocument/rename",
-        "4:0",
-        LATER,
-    ),
-    (
         &["fixtures", "fixtures-sharing"],
         "renaming.sh",
         "textDocument/rename",
         "137:0",
         LATER,
-    ),
-    (
-        &["fixtures"],
-        "renaming.sh",
-        "textDocument/rename",
-        "101:0",
-        SOURCED,
-    ),
-    (
-        &["fixtures"],
-        "renaming.sh",
-        "textDocument/rename",
-        "102:0",
-        SOURCED,
     ),
 ];
 

@@ -531,58 +531,46 @@ fn renamed(scripts: &[(&str, &str)], line: usize, character: usize) -> Vec<Vec<S
 }
 
 #[test]
-fn renaming_reaches_uses_that_run_after_the_declaration() {
-    let scripts = [
-        (
-            "main.sh",
-            "main() {\n  helper\n}\nhelper() { :; }\n. ./lib.sh\nmain\n",
-        ),
-        ("lib.sh", "helper\nf() { local helper=1; }\n"),
-    ];
-    for (line, character) in [(3, 1), (1, 3)] {
-        let edits = renamed(&scripts, line, character);
-        assert_eq!(edits, [vec!["1:2-1:8", "3:0-3:6"], vec!["0:0-0:6"]]);
+fn renaming_a_function_reaches_those_above_that_call_it() {
+    let main = "main() {\n  helper\n}\n# main\nhelper() { :; }\nmain\n";
+    for (line, character) in [(4, 1), (1, 3)] {
+        let edits = renamed(&[("main.sh", main)], line, character);
+        assert_eq!(edits, [["1:2-1:8", "4:0-4:6"]]);
     }
-    // Sourced by a function.
-    let edits = renamed(
-        &[
-            ("main.sh", "x() { :; }\nmain() { . ./lib.sh; }\nmain\n"),
-            ("lib.sh", "x\n"),
-        ],
-        0,
-        0,
-    );
-    assert_eq!(edits, [vec!["0:0-0:1"], vec!["0:0-0:1"]]);
 }
 
 #[test]
-fn renaming_leaves_uses_that_may_run_before_the_declaration() {
-    // The program `ls` runs at the start, in the loop, and through `early`.
-    let main = "ls\n. ./lib.sh\nfor d in /; do ls; done\ninner() { ls; }\nearly() { inner; }\nearly\nf() { ls; }\nls() { :; }\nls\n";
-    let edits = renamed(&[("main.sh", main), ("lib.sh", "ls\ng() { ls; }\n")], 7, 0);
-    assert_eq!(
-        edits,
-        [vec!["6:6-6:8", "7:0-7:2", "8:0-8:2"], vec!["1:6-1:8"]]
-    );
-
-    // A default from the environment, and a use in the function that then sets the variable.
-    let edits = renamed(&[("main.sh", "port=${port:-1}\necho $port\n")], 1, 7);
-    assert_eq!(edits, [["0:0-0:4", "1:6-1:10"]]);
-    let main = "main() {\n  echo $mode\n  mode=2\n  echo $mode\n}\nmain\n";
-    let edits = renamed(&[("main.sh", main)], 2, 3);
-    assert_eq!(edits, [["2:2-2:6", "3:8-3:12"]]);
-
-    // The library prints the variable of whichever script sources it.
-    let edits = renamed(
-        &[
-            ("main.sh", "prefix=one\n. ./log.sh\nlog\n"),
-            ("two.sh", "prefix=two\n. ./log.sh\nlog\n"),
-            ("log.sh", "log() { echo $prefix; }\n"),
-        ],
-        0,
-        1,
-    );
-    assert_eq!(edits, [vec!["0:0-0:6"], vec![], vec![]]);
+fn renaming_a_function_leaves_calls_that_may_run_before_it() {
+    // `f` runs above the function, which is named after a program, or might.
+    for above in [
+        "f",
+        "time f",
+        "eval f",
+        "\"f\"",
+        "eval \"f; g\"",
+        "trap 'f' EXIT",
+        "g() { f; }; g",
+        "run() { \"$@\"; }; run f",
+        "x=$(f)",
+        ". ./lib.sh",
+        "g() { . ./lib.sh; }; g",
+    ] {
+        let main = format!("f() {{ ls; }}\n{above}\nls() {{ :; }}\nls\n");
+        let edits = renamed(&[("main.sh", &main), ("lib.sh", "f\n")], 2, 0);
+        assert_eq!(edits[0], ["2:0-2:2", "3:0-3:2"], "{above}");
+    }
+    // The function may not be there, or not be the only one.
+    for definition in [
+        "[ -n \"$x\" ] || ls() { :; }",
+        "if x; then ls() { :; }; fi",
+        "g() { ls() { :; }; }",
+        "ls() { :; }; ls() { x; }",
+    ] {
+        let main = format!("f() {{ ls; }}\n{definition}\nf\n");
+        let edits = renamed(&[("main.sh", &main)], 1, definition.find("ls").unwrap());
+        assert!(!edits[0].is_empty(), "{definition}");
+        assert!(!edits[0].contains(&"0:6-0:8".into()), "{definition}");
+    }
 }
 
 #[test]

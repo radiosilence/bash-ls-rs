@@ -105,7 +105,7 @@ With [bash-completion](https://github.com/scop/bash-completion) installed, a com
 ## Where it differs from bash-language-server
 
 - References and highlights are those of the one variable or function at the cursor. bash-language-server gives every use of the name.
-- Renaming a function or global also changes uses in functions above its declaration, and in scripts that the declaring one sources. bash-language-server leaves them with the old name. A use that may run before the declaration keeps its name, as does a sourced script that serves another script's variable of that name.
+- Renaming a function also changes calls of it in functions above it, which bash-language-server leaves with the old name. They keep it if they might run before the function is defined, or if the script may not define it.
 - `source "$(dirname "$0")/lib.sh"` is followed, as `source "$folder/lib.sh"` is by both.
 - A sourced file that does not end in `.sh`, `.bash`, `.inc`, `.command` or `.bats` is read again when one that does changes, or when it is opened.
 - There is no `explainshellEndpoint`: hover shows man pages and `help`, and never sends a command to a website.
