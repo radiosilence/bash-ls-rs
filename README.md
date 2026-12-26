@@ -18,12 +18,16 @@ Medians on an M1 Pro.
 Everything bash-language-server does, and:
 
 - **Parameters.** It reads what a function takes from how the function uses `$1`, `$2` and `shift`. `local name=$1 greeting=${2:-hello}` makes `greet name [greeting]`, shown while you type a call and as hints on the calls there are.
+- **Calls that cannot be right.** It reports a call that leaves out an argument its function needs or gives more than it takes, and a misspelt command, each with fixes. On a command that nothing runs it offers to source the script that defines it, or to write the function. It says nothing where it cannot be sure, such as in a script that uses `eval` or sources a file it cannot find. `# bash-ls-rs disable=missing-argument` on the line above turns a check off there, or for the whole script when it is at the top.
+- **Completing what is not sourced yet.** A function of a script that only defines things is offered everywhere in the project, and choosing it adds the `source` line.
+- **Values.** Hovering over a variable lists what it is set to, where every place that sets it can be read: an assignment, a loop, the calls of its function, or the `choices` of a mise task. The same values are completed as `case` patterns and beside `=` in a test.
+- **Every fix at once.** The action `source.fixAll` applies all of ShellCheck's own fixes, which an editor can do as it saves. A function ShellCheck finds unused is faded and can be removed.
 - **References to the thing, not its name.** A `local x` and a global `x` are two variables, in references and highlights as in renaming. Uses above a global's declaration count, since a function can run after it.
 - **Call hierarchy**, across the scripts that source each other.
-- **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split `local x=$(…)`, and replace backticks, `[` or `function f`. Bash makes much depend on where a word is expanded, so each is offered only where the script is known to do the same after it. Splitting `local` is the exception: it is there to stop hiding a failure.
+- **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split `local x=$(…)`, replace backticks, `[` or `function f`, and start fewer programs: `$(<file)` for `$(cat file)`, `{1..9}` for `$(seq 9)`, `sort -u` for `sort | uniq`. Bash makes much depend on where a word is expanded, so each is offered only where the script is known to do the same after it. Splitting `local` is the exception: it is there to stop hiding a failure.
 - **Moving files.** Renaming a script or its folder changes the `source` lines and `# shellcheck source=` directives that find it, and the path in each opens the file. A path that starts with a variable is changed only where the variable is the script's own folder.
 - **Scripts with no ending.** Before they are opened it finds those whose `#!` line names a shell, such as mise's file tasks and git hooks, and what they source, whatever that is called. It looks in hidden folders known to hold scripts, among them `.mise/tasks`, `.githooks` and `.github`.
-- **mise tasks.** The arguments a `#USAGE` line declares are variables: `$usage_version` is completed, its hover and definition are that line, and ShellCheck's warning that nothing assigns it is left out. A relative `source` is also looked for in the folder mise runs the task in.
+- **mise tasks.** After `mise run`, task names and their flags are completed, hover and definition find the task, and a misspelt name is reported. The arguments a `#USAGE` line declares are variables: `$usage_version` is completed, its hover and definition are that line, and ShellCheck's warning that nothing assigns it is left out. A relative `source` is also looked for in the folder mise runs the task in.
 - **Semantic tokens** that tell functions, builtins and programs apart. A command that nothing runs has none.
 - **Folding, growing the selection by syntax, a nested outline, and formatting a selection.**
 
@@ -60,6 +64,8 @@ As each server lists them when it starts.
 | Signature help, inlay hints | | ✓ |
 | Call hierarchy, document links | | ✓ |
 | Refactoring | | ✓ |
+| Diagnostics of its own, with fixes | | ✓ |
+| Fixing everything on save | | ✓ |
 | Updating `source` when a file moves | | ✓ |
 | Semantic tokens, folding, selection ranges | | ✓ |
 | Formatting a selection | | ✓ |
@@ -104,6 +110,12 @@ Zed looks for the program on the `PATH` of your login shell. Give the path that 
 
 Zed keeps the name `bash-language-server` in its menus; the version shown there tells the two apart. Parameter hints and colours by meaning are off in Zed by default, and the `languages` part turns them on.
 
+To apply ShellCheck's fixes on save, add this to `Shell Script`. Quoting a variable can change what a script does, so look over what it changed:
+
+```json
+"code_actions_on_format": { "source.fixAll.shellcheck": true }
+```
+
 ### Helix
 
 In `languages.toml`:
@@ -129,6 +141,7 @@ An editor sends these under `bashIde`, or as `initializationOptions`. The enviro
 | `globPattern` | `GLOB_PATTERN` | `**/*@(.sh\|.inc\|.bash\|.command)` | Which files are scripts. Setting it turns off the search for scripts with no ending |
 | `includeAllWorkspaceSymbols` | `INCLUDE_ALL_WORKSPACE_SYMBOLS` | `false` | Offer every script's declarations in every other, not only in those that source it |
 | `enableSourceErrorDiagnostics` | `ENABLE_SOURCE_ERROR_DIAGNOSTICS` | `false` | Report a `source` whose file cannot be worked out |
+| `enableCallDiagnostics` | `ENABLE_CALL_DIAGNOSTICS` | `true` | Report calls with the wrong number of arguments, and commands and mise tasks that do not exist |
 | `logLevel` | `BASH_IDE_LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error`, written to stderr |
 | `shellcheckPath` | `SHELLCHECK_PATH` | `shellcheck` | Empty turns linting off |
 | `shellcheckArguments` | `SHELLCHECK_ARGUMENTS` | none | A list, or one string split at spaces |

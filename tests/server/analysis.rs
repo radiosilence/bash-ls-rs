@@ -52,17 +52,17 @@ impl Project {
     }
 }
 
-fn place(range: &Value) -> String {
+pub fn place(range: &Value) -> String {
     let at = |end: &str| format!("{}:{}", range[end]["line"], range[end]["character"]);
     format!("{}-{}", at("start"), at("end"))
 }
 
-fn places(items: &Value) -> Vec<String> {
+pub fn places(items: &Value) -> Vec<String> {
     let items = items.as_array().unwrap().iter();
     items.map(|item| place(&item["range"])).collect()
 }
 
-fn position(text: &str, offset: usize) -> Value {
+pub fn position(text: &str, offset: usize) -> Value {
     let before = &text[..offset];
     json!({
         "line": before.matches('\n').count(),
@@ -70,7 +70,7 @@ fn position(text: &str, offset: usize) -> Value {
     })
 }
 
-fn offset(text: &str, position: &Value) -> usize {
+pub fn offset(text: &str, position: &Value) -> usize {
     let line = position["line"].as_u64().unwrap() as usize;
     let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
     let mut units = position["character"].as_u64().unwrap() as usize;
@@ -85,7 +85,7 @@ fn offset(text: &str, position: &Value) -> usize {
     at
 }
 
-fn apply(text: &str, edits: &Value) -> String {
+pub fn apply(text: &str, edits: &Value) -> String {
     let mut edits: Vec<_> = edits
         .as_array()
         .unwrap()

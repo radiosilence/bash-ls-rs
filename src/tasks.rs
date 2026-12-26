@@ -68,6 +68,46 @@ pub fn arguments(document: &Document) -> Vec<Symbol> {
     found
 }
 
+/// The values a task's argument can have, if its usage lists them.
+pub fn choices(document: &Document, name: &str) -> Option<Vec<String>> {
+    if !name.starts_with("usage_") {
+        return None;
+    }
+    let argument = arguments(document)
+        .into_iter()
+        .find(|argument| argument.name == name)?;
+    let mut row = argument.span.start.row;
+    let mut said = usage(document.line(row)?)?;
+    if !said.contains("choices") {
+        if !said.ends_with('{') {
+            return None;
+        }
+        loop {
+            row += 1;
+            said = usage(document.line(row)?)?;
+            if said == "}" {
+                return None;
+            }
+            if said.starts_with("choices") {
+                break;
+            }
+        }
+    }
+    let (_, listed) = said.split_once("choices")?;
+    let listed = listed.split('}').next()?;
+    let choices: Vec<String> = if listed.contains('"') {
+        listed
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    } else {
+        listed.split_whitespace().map(str::to_owned).collect()
+    };
+    (!choices.is_empty()).then_some(choices)
+}
+
 pub fn is_argument(document: &Document, name: &str) -> bool {
     name.starts_with("usage_")
         && arguments(document)
@@ -80,7 +120,7 @@ pub fn usage(line: &str) -> Option<&str> {
     marked(line, "USAGE")
 }
 
-fn marked<'l>(line: &'l str, marker: &str) -> Option<&'l str> {
+pub fn marked<'l>(line: &'l str, marker: &str) -> Option<&'l str> {
     let rest = line.strip_prefix('#')?.trim_start();
     let said = rest.strip_prefix(marker).or_else(|| {
         rest.strip_prefix('[')?

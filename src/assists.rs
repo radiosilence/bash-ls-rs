@@ -885,6 +885,16 @@ fn rewrites(
                 found.extend(split_declaration(workspace, uri, document, node));
             }
             "if_statement" => found.extend(invert(workspace, uri, document, node)),
+            "command_substitution" | "pipeline" => {
+                let functions = functions::Functions::of(workspace, uri);
+                if let Some((title, edit)) = fewer_processes(document, node, is_bash)
+                    && !["cat", "seq", "basename", "sort", "uniq"]
+                        .iter()
+                        .any(|name| functions.has(name))
+                {
+                    found.push(rewrite(title, vec![edit]));
+                }
+            }
             "function_definition" if is_bash => {
                 if let (Some(name), Some(body)) = (
                     node.child_by_field_name("name"),
@@ -1023,6 +1033,101 @@ fn split_declaration(
 }
 
 /// Swaps the two branches of an `if` with a single `else`.
+/// Writes what starts a program as something the shell, or one program fewer, does alike.
+fn fewer_processes(
+    document: &Document,
+    node: Node,
+    is_bash: bool,
+) -> Option<(&'static str, (Span, String))> {
+    if node.has_error() {
+        return None;
+    }
+    let called = |command: Node| -> Option<(String, Vec<String>)> {
+        if command.kind() != "command"
+            || functions::command_name(command) != command.named_child(0)?.named_child(0)
+        {
+            return None;
+        }
+        let name = document.source(functions::command_name(command)?);
+        let arguments = functions::arguments(command);
+        // A redirect or an assignment is a child too.
+        let is_whole = command.named_child_count() == arguments.len() + 1;
+        let said = |argument: &Node| document.source(*argument).to_owned();
+        is_whole.then(|| (name.to_owned(), arguments.iter().map(said).collect()))
+    };
+    let parts = syntax::named_children(node);
+    if node.kind() == "pipeline" {
+        let [.., sort, uniq] = parts[..] else {
+            return None;
+        };
+        let (sort_name, files) = called(sort)?;
+        // With a key, `-u` compares that alone.
+        let is_simple = files
+            .iter()
+            .all(|file| !file.contains(['-', '$', '*', '?', '[', '{']));
+        let between = document
+            .text()
+            .get(sort.end_byte()..uniq.start_byte())?
+            .trim();
+        if (sort_name.as_str(), called(uniq)?) != ("sort", ("uniq".into(), Vec::new()))
+            || !is_simple
+            || between != "|"
+            || reads_pipe(document)
+        {
+            return None;
+        }
+        let name = functions::command_name(sort)?;
+        let files = document.text().get(name.end_byte()..sort.end_byte())?;
+        let span = Span {
+            start: name.end_position(),
+            end: uniq.end_position(),
+        };
+        return Some(("Use `sort -u`", (span, format!(" -u{files}"))));
+    }
+    let [command] = parts[..] else {
+        return None;
+    };
+    let (name, arguments) = called(command)?;
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match (name.as_str(), &arguments[..]) {
+        ("cat", [file])
+            if is_bash
+                && !file.starts_with('-')
+                && (file.starts_with('"') || !file.contains(['$', '*', '?', '[', '{', '`'])) =>
+        {
+            Some(("Read with `$(<…)`", (Span::of(node), format!("$(<{file})"))))
+        }
+        ("basename", ["\"$0\""]) => Some(("Use `${0##*/}`", (Span::of(node), "${0##*/}".into()))),
+        ("seq", ends)
+            if is_bash
+                && node.parent()?.kind() == "for_statement"
+                && !document.text().contains("IFS") =>
+        {
+            let (first, last) = match ends {
+                [last] => ("1", *last),
+                [first, last] => (*first, *last),
+                _ => return None,
+            };
+            let number = |text: &str| {
+                let is_written_plainly = text == "0" || !text.starts_with('0');
+                text.parse::<u32>().ok().filter(|_| is_written_plainly)
+            };
+            (number(first)? <= number(last)?).then(|| {
+                (
+                    "Use a range",
+                    (Span::of(node), format!("{{{first}..{last}}}")),
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a script looks at the status of each part of a pipeline.
+fn reads_pipe(document: &Document) -> bool {
+    document.text().contains("PIPESTATUS")
+}
+
 fn invert(workspace: &Workspace, uri: &Url, document: &Document, node: Node) -> Option<Assist> {
     let children = syntax::children(node);
     let place = |kind: &str| children.iter().position(|child| child.kind() == kind);

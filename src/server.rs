@@ -27,8 +27,11 @@ use crate::shellcheck::{self, Finding, Linted, Linter, Reported, Settings};
 use crate::words::{self, Manual, Programs};
 use crate::workspace::{self, Origin, Workspace};
 use crate::{
-    assists, functions::Functions, inputs, navigation, rename, shebang, shfmt, sourcing, structure,
-    tasks, tokens,
+    assists, checks,
+    functions::Functions,
+    inputs,
+    mise::{self, Task, Tasks},
+    navigation, rename, shebang, shfmt, sourcing, structure, syntax, tasks, tokens, values,
 };
 
 enum Event {
@@ -44,6 +47,19 @@ enum Event {
         search: usize,
         found: HashSet<Url>,
     },
+}
+
+/// Whether a script is for a shell enough like bash. The others differ too much in what a word turns
+/// into and what is local.
+fn is_plain_shell(shell: &str) -> bool {
+    matches!(shell, "bash" | "sh" | "dash" | "ash" | "busybox")
+}
+
+fn title(action: &CodeActionOrCommand) -> &str {
+    match action {
+        CodeActionOrCommand::CodeAction(action) => &action.title,
+        CodeActionOrCommand::Command(command) => &command.title,
+    }
 }
 
 /// Sets how much is logged, once the configuration says.
@@ -92,6 +108,7 @@ fn capabilities() -> ServerCapabilities {
                     CodeActionKind::REFACTOR_EXTRACT,
                     CodeActionKind::REFACTOR_INLINE,
                     CodeActionKind::REFACTOR_REWRITE,
+                    CodeActionKind::new(shellcheck::FIX_ALL),
                 ]),
                 ..Default::default()
             }
@@ -164,6 +181,10 @@ struct Server {
     /// The version of each script open in the editor.
     open: HashMap<Url, i32>,
     linter: Option<Linter>,
+    /// What ShellCheck last said of each open script, and which version of it.
+    findings: HashMap<Url, (i32, Vec<Finding>)>,
+    /// Whether a look through the workspace has finished, so that every script is known.
+    searched: bool,
     /// What was last reported about each open script, whose actions the editor may ask for.
     reported: HashMap<Url, Vec<Reported>>,
     /// The latest search of the workspace. An earlier one stops when it sees it is not.
@@ -231,6 +252,8 @@ impl Server {
             workspace: Workspace::new(root.and_then(|root| root.to_file_path().ok())),
             open: HashMap::new(),
             linter: None,
+            findings: HashMap::new(),
+            searched: false,
             reported: HashMap::new(),
             search: Arc::default(),
             programs: Arc::default(),
@@ -421,6 +444,7 @@ impl Server {
                 } = serde_json::from_value(params)?;
                 self.open.remove(&uri);
                 self.reported.remove(&uri);
+                self.findings.remove(&uri);
                 if let Some(linter) = &mut self.linter {
                     linter.cancel(&uri);
                 }
@@ -502,6 +526,25 @@ impl Server {
         if self.configured {
             self.check(&uri);
         }
+        self.recheck(Some(&uri));
+    }
+
+    /// Reports again on the other open scripts that see `changed`, or on every one, without
+    /// linting them again.
+    fn recheck(&mut self, changed: Option<&Url>) {
+        let affected: Vec<Url> = (self.findings.keys())
+            .filter(|uri| {
+                changed.is_none_or(|changed| {
+                    *uri != changed && self.workspace.visible_from(uri).contains(changed)
+                })
+            })
+            .cloned()
+            .collect();
+        for uri in affected {
+            if let Some((version, findings)) = self.findings.remove(&uri) {
+                self.report(uri, version, findings);
+            }
+        }
     }
 
     /// Lints an open script, or reports what is known without linting.
@@ -512,11 +555,11 @@ impl Server {
         };
         match &mut self.linter {
             Some(linter) => linter.lint(uri, version, document.text()),
-            None => self.report(uri.clone(), version, &[]),
+            None => self.report(uri.clone(), version, Vec::new()),
         }
     }
 
-    fn report(&mut self, uri: Url, version: i32, findings: &[Finding]) {
+    fn report(&mut self, uri: Url, version: i32, findings: Vec<Finding>) {
         let Some(script) = self
             .workspace
             .get(&uri)
@@ -524,7 +567,17 @@ impl Server {
         else {
             return;
         };
-        let reported = shellcheck::actions(&uri, &script.document, findings);
+        let mut reported = shellcheck::actions(&uri, &script.document, &findings);
+        let shell = shebang::shell(&uri, script.document.text()).name;
+        if self.config.enable_call_diagnostics && is_plain_shell(&shell) {
+            reported.extend(checks::find(
+                &self.workspace,
+                &self.programs,
+                &uri,
+                shell == "bash",
+                self.searched,
+            ));
+        }
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
         if self.config.enable_source_error_diagnostics && !self.workspace.share_symbols {
             diagnostics.extend(script.sources.iter().filter_map(|source| {
@@ -546,6 +599,7 @@ impl Server {
         }
         diagnostics.extend(reported.iter().map(|reported| reported.diagnostic.clone()));
         self.reported.insert(uri.clone(), reported);
+        self.findings.insert(uri.clone(), (version, findings));
         self.publish(uri, diagnostics, Some(version));
     }
 
@@ -564,6 +618,7 @@ impl Server {
     fn search(&mut self) {
         let search = self.search.fetch_add(1, Ordering::Relaxed) + 1;
         let Some(root) = self.workspace.root().map(Path::to_owned) else {
+            self.searched = true;
             return;
         };
         let pattern = match Pattern::new(&self.config) {
@@ -608,7 +663,7 @@ impl Server {
                     .as_ref()
                     .is_some_and(|linter| linter.ran(&linted))
                 {
-                    self.report(linted.uri, linted.version, &linted.findings);
+                    self.report(linted.uri, linted.version, linted.findings);
                 }
             }
             Event::Found { search, uri, read } if search == latest => {
@@ -621,6 +676,8 @@ impl Server {
                 for uri in &found {
                     self.workspace.load_sources(uri);
                 }
+                self.searched = true;
+                self.recheck(None);
             }
             Event::Found { .. } | Event::Searched { .. } => {}
         }
@@ -670,10 +727,13 @@ impl Server {
                     text_document_position_params: at,
                     ..
                 } = read(request)?;
-                reply.send(
-                    self.workspace
-                        .definition(&at.text_document.uri, at.position),
-                );
+                let uri = &at.text_document.uri;
+                if let Some((_, task)) = self.task(uri, at.position) {
+                    let file = Url::from_file_path(&task.path).ok();
+                    reply.send(file.map(|uri| vec![Location::new(uri, task.range())]));
+                } else {
+                    reply.send(self.workspace.definition(uri, at.position));
+                }
             }
             "textDocument/documentHighlight" => {
                 let DocumentHighlightParams {
@@ -784,11 +844,28 @@ impl Server {
                 let uri = &text_document.uri;
                 if let Some(document) = self.workspace.document(uri) {
                     let shell = shebang::shell(uri, document.text()).name;
-                    // The others differ too much in what a word turns into and what is local.
-                    if matches!(shell.as_str(), "bash" | "sh" | "dash" | "ash" | "busybox") {
+                    if is_plain_shell(&shell) {
                         let is_bash = shell == "bash";
+                        // A finding here may offer the same.
+                        let point = document.point(range.start);
+                        let more = checks::suggestions(
+                            &self.workspace,
+                            &self.programs,
+                            uri,
+                            point,
+                            is_bash,
+                        );
+                        for more in more {
+                            if !actions.iter().any(|action| title(action) == title(&more)) {
+                                actions.push(more);
+                            }
+                        }
                         actions.extend(assists::assists(&self.workspace, uri, range, is_bash));
                     }
+                }
+                let fixes = reported.iter().filter(|reported| reported.fix.is_some());
+                if context.only.is_some() || fixes.count() > 1 {
+                    actions.extend(shellcheck::fix_all(uri, reported));
                 }
                 if let Some(only) = &context.only {
                     actions.retain(|action| match action {
@@ -952,12 +1029,16 @@ impl Server {
     }
 
     fn complete(&self, uri: &Url, position: Position, reply: Reply) {
+        let document = self.workspace.document(uri);
+        let is_bash =
+            document.is_some_and(|document| shebang::shell(uri, document.text()).name == "bash");
         let found = completion::complete(
             &self.workspace,
             &self.programs,
             self.snippets,
             uri,
             position,
+            is_bash,
         );
         let mut items = found.items;
         match found.options {
@@ -992,6 +1073,18 @@ impl Server {
         });
     }
 
+    /// The mise task that a `mise run` at `position` names.
+    fn task(&self, uri: &Url, position: Position) -> Option<(String, Task)> {
+        let document = self.workspace.document(uri)?;
+        let point = document.point(position);
+        let command = syntax::ancestor(document.node_at(point)?, &["command"])?;
+        let named = mise::named(command, document)?;
+        let is_there = named.start_position() <= point && point <= named.end_position();
+        let name = syntax::literal(named, document.text()).filter(|_| is_there)?;
+        let task = Tasks::of(&uri.to_file_path().ok()?).named.remove(&name)?;
+        Some((name, task))
+    }
+
     fn hover(&self, uri: &Url, position: Position, reply: Reply) {
         let hover = |contents| Hover {
             contents: HoverContents::Markup(contents),
@@ -1001,6 +1094,12 @@ impl Server {
         let Some(document) = self.workspace.document(uri) else {
             return nothing();
         };
+        if let Some((name, task)) = self.task(uri, position) {
+            let description = task.description.unwrap_or_default();
+            let path = completion::relative_to(uri, &task.path);
+            let text = format!("Task: **{name}** - *defined in {path}*\n\n{description}");
+            return reply.send(hover(completion::markdown(text.trim_end().to_owned())));
+        }
         let point = document.point(position);
         let Some(word) = workspace::word_at(document, point).filter(|word| !word.starts_with('#'))
         else {
@@ -1023,16 +1122,24 @@ impl Server {
         }
         let elsewhere =
             |(from, symbol): &(Url, Symbol)| from != uri || symbol.span.start.row != point.row;
-        match completion::distinct(declared, uri)
+        let described = match completion::distinct(declared, uri)
             .iter()
             .filter(|found| elsewhere(found))
             .collect::<Vec<_>>()[..]
         {
-            [(from, symbol)] => {
-                reply.send(completion::describe(&self.workspace, uri, from, symbol).map(hover))
-            }
-            _ => nothing(),
+            [(from, symbol)] => completion::describe(&self.workspace, uri, from, symbol),
+            _ => None,
+        };
+        let values = values::of(&self.workspace, uri, position);
+        let said: Vec<String> = described
+            .map(|described| described.value)
+            .into_iter()
+            .chain(values.map(|values| values::sentence(&values)))
+            .collect();
+        if said.is_empty() {
+            return nothing();
         }
+        reply.send(hover(completion::markdown(said.join("\n\n"))));
     }
 
     fn rename_target(&self, uri: &Url, position: Position) -> Option<(rename::Target, &Document)> {

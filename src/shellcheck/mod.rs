@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use lsp_types::{
     CodeActionOrCommand, CodeDescription, Diagnostic, DiagnosticSeverity, DiagnosticTag,
-    NumberOrString, Position, Range, Url,
+    NumberOrString, Position, Range, TextEdit, Url,
 };
 use serde::Deserialize;
 
@@ -26,7 +26,7 @@ use crate::document::Document;
 use crate::process::{self, Finished};
 use crate::{shebang, tasks};
 
-pub use actions::{actions, unique};
+pub use actions::{FIX_ALL, actions, command_at, fix_all, unique};
 
 /// Longer than any script should need; without it one that follows many sources could run on.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -279,6 +279,8 @@ pub struct Reported {
     pub id: String,
     pub diagnostic: Diagnostic,
     pub actions: Vec<CodeActionOrCommand>,
+    /// The edits of its own fix, for fixing everything at once.
+    pub fix: Option<Vec<TextEdit>>,
 }
 
 impl Finding {
@@ -306,8 +308,8 @@ impl Finding {
             .map(|href| CodeDescription { href }),
             source: Some("shellcheck".into()),
             message: self.message.clone(),
-            // An unused variable, which editors fade.
-            tags: (self.code == 2034).then(|| vec![DiagnosticTag::UNNECESSARY]),
+            // What is never used or reached, which editors fade.
+            tags: matches!(self.code, 2034 | 2317 | 2329).then(|| vec![DiagnosticTag::UNNECESSARY]),
             data: Some(serde_json::json!({ "id": id })),
             ..Diagnostic::default()
         };

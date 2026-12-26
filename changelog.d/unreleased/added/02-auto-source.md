@@ -1,0 +1,1 @@
+- **Completing a function of another script adds the `source` line.** Only scripts that do nothing but define things are offered.

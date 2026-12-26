@@ -143,7 +143,10 @@ fn ask(client: &mut Client, script: &Path, text: &str) -> Answers {
             if method == "textDocument/rename" {
                 params["newName"] = "renamed".into();
             }
-            let answer = client.request(method, params);
+            let mut answer = client.request(method, params);
+            if method == "textDocument/hover" {
+                without_values(&mut answer);
+            }
             renames |= method == "textDocument/prepareRename" && !answer.is_null();
             add(method, format!("{line}:{character}"), normal(answer));
         }
@@ -151,12 +154,32 @@ fn ask(client: &mut Client, script: &Path, text: &str) -> Answers {
     answers
 }
 
+/// Takes out what this server alone adds to a hover: the values a variable is given.
+fn without_values(answer: &mut Value) {
+    let Some(said) = answer["contents"]["value"].as_str() else {
+        return;
+    };
+    let others: Vec<&str> = said
+        .split("\n\n")
+        .filter(|part| !part.starts_with("Set to "))
+        .collect();
+    if others.is_empty() {
+        *answer = Value::Null;
+    } else {
+        answer["contents"]["value"] = others.join("\n\n").into();
+    }
+}
+
 /// An answer without what depends on the machine or means nothing: where the repository is, the
 /// order of places, and how each server labels its own items.
 fn normal(answer: Value) -> Value {
     match answer {
         Value::Array(items) => {
-            let items = items.into_iter().filter(|item| {
+            // Only this server offers values and functions that are not sourced yet, out of order.
+            let items = items
+                .into_iter()
+                .filter(|item| item.get("sortText").is_none());
+            let items = items.filter(|item| {
                 // Reserved words and builtins are compared once, by name, in a test of their own.
                 item.get("label").is_none()
                     || matches!(item["kind"].as_i64(), Some(6))
@@ -451,6 +474,13 @@ fn findings_and_fixes_are_alike() {
                     };
                     for action in actions.as_array().unwrap() {
                         let title = action["title"].as_str().unwrap();
+                        // Only this server offers these.
+                        if ["Remove `", "Create function", "Source "]
+                            .iter()
+                            .any(|ours| title.starts_with(ours))
+                        {
+                            continue;
+                        }
                         let mut edit = action["edit"].to_string();
                         // Above the first command rather than above the empty line before it,
                         // where the script may be in a YAML file.
@@ -463,7 +493,12 @@ fn findings_and_fixes_are_alike() {
                         }
                         add(title, normal(serde_json::from_str(&edit).unwrap()));
                     }
-                    add("finding", normal(diagnostic.clone()));
+                    let mut finding = diagnostic.clone();
+                    // bash-language-server fades an unused variable, but no unused function.
+                    if finding["code"] != "SC2034" {
+                        finding.as_object_mut().unwrap().remove("tags");
+                    }
+                    add("finding", normal(finding));
                 }
                 answers.push((name.clone(), found));
             }

@@ -322,8 +322,20 @@ impl<'w> Functions<'w> {
         }
     }
 
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.found.keys().map(String::as_str)
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.found.contains_key(name)
+    }
+
+    /// The function called `name`, if there is just one.
+    pub fn only(&self, name: &str) -> Option<Function<'w>> {
+        match &self.found.get(name)?[..] {
+            [(uri, span)] => Function::at(self.workspace, uri, *span),
+            _ => None,
+        }
     }
 
     /// The function a call at `point` runs: the last one declared before it, or else the first

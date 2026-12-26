@@ -1,0 +1,1 @@
+- **`source.fixAll` applies every ShellCheck fix**, so an editor can do it on save. An unused function is faded and can be removed.

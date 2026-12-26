@@ -1,0 +1,1 @@
+- **Refactorings that start fewer programs**: `$(<file)`, `{1..9}`, `${0##*/}` and `sort -u`.

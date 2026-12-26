@@ -1,0 +1,1 @@
+- **`mise run` is understood.** Task names and flags are completed, and hover and definition find the task.

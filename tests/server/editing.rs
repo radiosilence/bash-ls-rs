@@ -200,7 +200,10 @@ fn an_action_is_never_offered_for_the_text_before_a_change() {
             .request("textDocument/codeAction", params)
             .as_array()
             .unwrap()
-            .len()
+            .iter()
+            // The rest are about what is there now.
+            .filter(|action| action["diagnostics"].is_array())
+            .count()
     };
     assert_eq!(actions(&mut client), 1);
     client.change(&uri, whole("slow"));
