@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- **It reports calls that cannot be right.** An argument missing that the function asks for with `${1:?}`, an extra one, and a misspelt command or mise task, each with fixes. `enableCallDiagnostics` turns them off. A command that nothing runs can be sourced from the script that defines it, or written.
+- **Completing a function of another script adds the `source` line.** Only scripts that do nothing but define things are offered.
+- **Hovering over a variable lists the values it is given**, and they are completed in `case` patterns and tests.
+- **`mise run` is understood.** Task names and flags are completed, and hover and definition find the task.
+- **`source.fixAll` applies every ShellCheck fix**, so an editor can do it on save. An unused function is faded and can be removed.
+- **Refactorings that start fewer programs**: `$(<file)`, `{1..9}` and `${0##*/}`.
+
+### Internal
+
+- **The README has the command to install with mise,** and a shorter setup for Zed.
+
 ## 0.2.2
 
 ### Added
