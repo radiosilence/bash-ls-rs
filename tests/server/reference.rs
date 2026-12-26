@@ -17,9 +17,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::client::{self, Client, uri};
 use serde_json::{Map, Value, json};
 
-/// Answers that are not bash-language-server's on purpose: the recording, the method, the place,
-/// and the reason.
-const DIFFERENCES: &[(&str, &str, &str, &str)] = &[];
+const LATER: &str = "the function above the declaration calls it";
+
+/// Answers that are not bash-language-server's on purpose: the recordings it is in, the script,
+/// the method, the place, and the reason.
+const DIFFERENCES: &[(&[&str], &str, &str, &str, &str)] = &[
+    (
+        &["scripts"],
+        "forward-definitions-1e08d1769911.sh",
+        "textDocument/rename",
+        "3:9",
+        LATER,
+    ),
+    (
+        &["fixtures", "fixtures-sharing"],
+        "renaming.sh",
+        "textDocument/rename",
+        "137:0",
+        LATER,
+    ),
+];
 
 const METHODS: [&str; 5] = [
     "textDocument/hover",
@@ -230,7 +247,7 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
     });
     let mut expected: BTreeSet<_> = DIFFERENCES
         .iter()
-        .filter(|(script, ..)| reference.keys().any(|(name, ..)| name == script))
+        .filter(|(recordings, ..)| recordings.contains(&name))
         .collect();
     let mut wrong = Vec::new();
     let places: BTreeSet<_> = reference.keys().chain(answers.keys()).collect();
@@ -240,10 +257,9 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
             continue;
         }
         let (script, method, at) = place;
-        if let Some(known) = DIFFERENCES
-            .iter()
-            .find(|known| (known.0, known.1, known.2) == (script, method, at))
-        {
+        if let Some(known) = DIFFERENCES.iter().find(|known| {
+            known.0.contains(&name) && (known.1, known.2, known.3) == (script, method, at)
+        }) {
             expected.remove(known);
             continue;
         }

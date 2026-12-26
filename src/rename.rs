@@ -4,6 +4,8 @@
 //! and functions that could own the name; then the uses of that declaration, leaving out those of
 //! an inner scope that declares the name again.
 
+use std::collections::HashSet;
+
 use tree_sitter::{Node, Point};
 
 use crate::declarations::{self, Kind};
@@ -340,6 +342,89 @@ pub fn uses(
         }
     }
     spans
+}
+
+/// The calls of the function `name` in functions above it, if they cannot run before it.
+///
+/// The function has to be defined once, outside everything else, so that it is there after its
+/// definition whatever the script did. The functions that call it must not be named above it, or
+/// in a script that is `sourced`, in any way that could run them.
+pub fn called_later(document: &Document, name: &str, sourced: &[&Document]) -> Vec<Span> {
+    let root = document.root();
+    let definitions = syntax::descendants(root, &["function_definition"], Point::default());
+    let mut definitions = definitions.into_iter().filter(|node| {
+        node.named_child(0)
+            .is_some_and(|named| document.source(named) == name)
+    });
+    let (Some(definition), None) = (definitions.next(), definitions.next()) else {
+        return Vec::new();
+    };
+    if definition.parent() != Some(root) {
+        return Vec::new();
+    }
+    let start = definition.start_position();
+    let mut early = HashSet::new();
+    let mut in_functions = Vec::new();
+    let mut name_in = |document: &'_ Document, until: Option<Point>| {
+        syntax::walk(document.root(), |node, _| {
+            if node.kind() == "comment" {
+                return false;
+            }
+            if node.child_count() > 0 && node.kind() != "string" {
+                return true;
+            }
+            let function = function_around(node).and_then(|function| function.named_child(0));
+            let words = document
+                .source(node)
+                .split(|letter: char| letter.is_whitespace() || "\"'`$(){};&|<>=".contains(letter))
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned);
+            match function {
+                Some(function) => {
+                    let function = document.source(function).to_owned();
+                    in_functions.extend(words.map(|word| (function.clone(), word)));
+                }
+                None if until.is_none_or(|until| node.start_position() < until) => {
+                    early.extend(words);
+                }
+                None => {}
+            }
+            true
+        });
+    };
+    name_in(document, Some(start));
+    for document in sourced {
+        name_in(document, None);
+    }
+    loop {
+        let before = early.len();
+        for (function, word) in &in_functions {
+            if early.contains(function) && !early.contains(word) {
+                early.insert(word.clone());
+            }
+        }
+        if early.len() == before {
+            break;
+        }
+    }
+    syntax::descendants(root, &["command_name"], Point::default())
+        .into_iter()
+        .filter(|node| {
+            node.start_position() < start
+                && document.source(*node) == name
+                && function_around(*node)
+                    .and_then(|function| function.named_child(0))
+                    .is_some_and(|function| !early.contains(document.source(function)))
+        })
+        .map(Span::of)
+        .collect()
+}
+
+/// The outermost function around a node.
+fn function_around(node: Node) -> Option<Node> {
+    syntax::ancestors(node)
+        .filter(|node| node.kind() == "function_definition")
+        .last()
 }
 
 /// Every use of a word in the script, whatever it means there.

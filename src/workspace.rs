@@ -379,15 +379,23 @@ impl Workspace {
                 Some((script, document.name_span(declaration).start))
             })
         };
-        let (declaring, start) = find(false).or_else(|| above.then(|| find(true)).flatten())?;
-        let start = (!above).then_some(start);
+        let found = find(false).or_else(|| above.then(|| find(true)).flatten());
+        if !above {
+            // From a use above the declaration there is none to go by, and every use is renamed.
+            let (declaring, start) = found?;
+            let later = self.called_later(&declaring, target);
+            let (declaring, mut own) = in_script(&declaring, Some(start), None)?;
+            own.extend(later);
+            let linked = self.linked_to(&declaring);
+            return Some(
+                std::iter::once((declaring, own))
+                    .chain(linked.iter().filter_map(|uri| in_script(uri, None, None)))
+                    .collect(),
+            );
+        }
+        let (declaring, _) = found?;
         // What the declaring script sources sees the name too, unless it has its own.
-        let sourced = if above {
-            self.reachable(&declaring)
-        } else {
-            Vec::new()
-        };
-        let sourced = sourced.into_iter().filter(|uri| {
+        let sourced = self.reachable(&declaring).into_iter().filter(|uri| {
             let search = Search {
                 from: None,
                 ..search
@@ -403,11 +411,33 @@ impl Workspace {
             .chain(sourced)
             .collect();
         Some(
-            std::iter::once(in_script(&declaring, start, None))
+            std::iter::once(in_script(&declaring, None, None))
                 .chain(others.iter().map(|uri| in_script(uri, None, None)))
                 .flatten()
                 .collect(),
         )
+    }
+
+    /// The calls of a function in others above it, where they can only mean that one.
+    fn called_later(&self, declaring: &Url, target: &Target) -> Vec<Range> {
+        let Some((script, document)) = self.get(declaring).zip(self.document(declaring)) else {
+            return Vec::new();
+        };
+        if target.kind != Kind::Function {
+            return Vec::new();
+        }
+        let sourced = script
+            .sourced()
+            .flat_map(|uri| std::iter::once(uri.clone()).chain(self.reachable(uri)));
+        let sourced: indexmap::IndexSet<Url> = sourced.collect();
+        let sourced: Vec<_> = sourced
+            .iter()
+            .filter_map(|uri| self.document(uri))
+            .collect();
+        rename::called_later(document, &target.name, &sourced)
+            .into_iter()
+            .map(|span| document.range(span))
+            .collect()
     }
 
     /// The scripts whose declarations `uri` sees, those sourced deepest first and itself last.
@@ -480,7 +510,12 @@ pub fn is_variable(document: &Document, point: Point) -> bool {
 }
 
 fn read(uri: &Url) -> Option<Document> {
-    let text = std::fs::read(uri.to_file_path().ok()?).ok()?;
+    let path = uri.to_file_path().ok()?;
+    // Reading `/dev/stdin` or a pipe would wait, the first on what the editor sends.
+    if !path.is_file() {
+        return None;
+    }
+    let text = std::fs::read(path).ok()?;
     Some(Document::new(String::from_utf8_lossy(&text).into_owned()))
 }
 

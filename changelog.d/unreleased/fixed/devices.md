@@ -1,0 +1,1 @@
+- **A script that sources `/dev/stdin` no longer stops the server.** It waited to read from it.

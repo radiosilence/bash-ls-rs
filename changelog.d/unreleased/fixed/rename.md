@@ -1,0 +1,1 @@
+- **Renaming a function reaches those above it that call it.** Their calls kept the old name and no longer ran.

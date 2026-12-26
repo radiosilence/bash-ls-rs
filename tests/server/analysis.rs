@@ -509,6 +509,84 @@ fn references_include_what_is_above_the_declaration() {
     assert_eq!(callers.as_array().unwrap().len(), 2);
 }
 
+/// What renaming the name at a place in `main.sh` edits in each script.
+fn renamed(scripts: &[(&str, &str)], line: usize, character: usize) -> Vec<Vec<String>> {
+    let mut project = Project::new(scripts);
+    let edit = project.ask(
+        "textDocument/rename",
+        "main.sh",
+        json!({ "position": { "line": line, "character": character }, "newName": "other" }),
+    );
+    let edits = scripts.iter().map(|(name, _)| {
+        let edits = &edit["changes"][project.uri(name)];
+        let mut edits = if edits.is_null() {
+            Vec::new()
+        } else {
+            places(edits)
+        };
+        edits.sort();
+        edits
+    });
+    edits.collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sourced_device_is_not_read() {
+    let edits = renamed(&[("main.sh", ". /dev/stdin\nf() { :; }\nf\n")], 1, 0);
+    assert_eq!(edits, [["1:0-1:1", "2:0-2:1"]]);
+}
+
+#[test]
+fn renaming_a_function_reaches_those_above_that_call_it() {
+    let main = "main() {\n  helper\n}\n# main\nhelper() { :; }\nmain\n";
+    for (line, character) in [(4, 1), (1, 3)] {
+        let edits = renamed(&[("main.sh", main)], line, character);
+        assert_eq!(edits, [["1:2-1:8", "4:0-4:6"]]);
+    }
+}
+
+#[test]
+fn renaming_from_a_call_above_the_function_reaches_every_call() {
+    let main = "end() { h; }\ntrap end EXIT\nmain() { h; }\nh() { :; }\nmain\n";
+    let edits = renamed(&[("main.sh", main)], 2, 9);
+    assert_eq!(edits, [["0:8-0:9", "2:9-2:10", "3:0-3:1"]]);
+}
+
+#[test]
+fn renaming_a_function_leaves_calls_that_may_run_before_it() {
+    // `f` runs above the function, which is named after a program, or might.
+    for above in [
+        "f",
+        "time f",
+        "eval f",
+        "\"f\"",
+        "eval \"f; g\"",
+        "trap 'f' EXIT",
+        "g() { f; }; g",
+        "run() { \"$@\"; }; run f",
+        "x=$(f)",
+        ". ./lib.sh",
+        "g() { . ./lib.sh; }; g",
+    ] {
+        let main = format!("f() {{ ls; }}\n{above}\nls() {{ :; }}\nls\n");
+        let edits = renamed(&[("main.sh", &main), ("lib.sh", "f\n")], 2, 0);
+        assert_eq!(edits[0], ["2:0-2:2", "3:0-3:2"], "{above}");
+    }
+    // The function may not be there, or not be the only one.
+    for definition in [
+        "[ -n \"$x\" ] || ls() { :; }",
+        "if x; then ls() { :; }; fi",
+        "g() { ls() { :; }; }",
+        "ls() { :; }; ls() { x; }",
+    ] {
+        let main = format!("f() {{ ls; }}\n{definition}\nf\n");
+        let edits = renamed(&[("main.sh", &main)], 1, definition.find("ls").unwrap());
+        assert!(!edits[0].is_empty(), "{definition}");
+        assert!(!edits[0].contains(&"0:6-0:8".into()), "{definition}");
+    }
+}
+
 #[test]
 fn a_new_name_is_new_to_every_script_it_runs_with() {
     let mut project = Project::new(&[
