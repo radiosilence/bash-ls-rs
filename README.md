@@ -76,6 +76,42 @@ Diagnostics need `shellcheck` on the `PATH` and formatting needs `shfmt`; the re
 
 It is for bash and POSIX sh. A zsh script is read as bash, which gets much of it right, and ShellCheck does not support it.
 
+### Zed
+
+Zed runs a `bash-language-server` of its own for shell scripts. Its settings can put this server in its place, with the path that `which bash-ls-rs` prints:
+
+```json
+{
+  "lsp": {
+    "bash-language-server": {
+      "binary": { "path": "/opt/homebrew/bin/bash-ls-rs", "arguments": ["start"] }
+    }
+  },
+  "languages": {
+    "Shell Script": {
+      "inlay_hints": { "enabled": true },
+      "semantic_tokens": "combined"
+    }
+  }
+}
+```
+
+Zed keeps the name `bash-language-server` in its menus; the version shown there tells the two apart. Parameter hints and colours by meaning are off in Zed by default, and the `languages` part turns them on. For shell inside other files, such as a workflow's `run:`, install [zed-kakehashi](https://github.com/radiosilence/zed-kakehashi).
+
+### Helix
+
+In `languages.toml`:
+
+```toml
+[language-server.bash-ls-rs]
+command = "bash-ls-rs"
+args = ["start"]
+
+[[language]]
+name = "bash"
+language-servers = ["bash-ls-rs"]
+```
+
 ## Settings
 
 An editor sends these under `bashIde`, or as `initializationOptions`. The environment variables are read first, so either overrides them.

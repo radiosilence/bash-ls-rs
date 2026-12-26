@@ -1,0 +1,1 @@
+- **The README says how to use the server in Zed and Helix.**
