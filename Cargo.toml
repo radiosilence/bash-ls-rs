@@ -1,6 +1,6 @@
 [package]
 name = "bash-ls-rs"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "A language server for bash: completion, navigation, renaming, ShellCheck and shfmt in one binary"
 license = "MIT"
