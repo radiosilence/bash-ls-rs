@@ -1,0 +1,1 @@
+- **The README has the command to install with mise,** and a shorter setup for Zed.

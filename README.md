@@ -68,6 +68,8 @@ As each server lists them when it starts.
 
 ```sh
 brew install radiosilence/tap/bash-ls-rs
+# or, with ShellCheck and shfmt
+mise use -g github:radiosilence/bash-ls-rs shellcheck shfmt
 # or
 cargo install --locked bash-ls-rs
 ```
@@ -78,13 +80,15 @@ It is for bash and POSIX sh. A zsh script is read as bash, which gets much of it
 
 ### Zed
 
-Zed runs a `bash-language-server` of its own for shell scripts. Its settings can put this server in its place, with the path that `which bash-ls-rs` prints:
+For shell inside other files, such as a workflow's `run:` or a mise task in TOML, install [zed-kakehashi](https://github.com/radiosilence/zed-kakehashi), which uses this server when it is installed.
+
+For shell scripts themselves, Zed runs a `bash-language-server` of its own. Its settings can put this server in its place:
 
 ```json
 {
   "lsp": {
     "bash-language-server": {
-      "binary": { "path": "/opt/homebrew/bin/bash-ls-rs", "arguments": ["start"] }
+      "binary": { "path": "bash-ls-rs", "arguments": ["start"] }
     }
   },
   "languages": {
@@ -96,7 +100,9 @@ Zed runs a `bash-language-server` of its own for shell scripts. Its settings can
 }
 ```
 
-Zed keeps the name `bash-language-server` in its menus; the version shown there tells the two apart. Parameter hints and colours by meaning are off in Zed by default, and the `languages` part turns them on. For shell inside other files, such as a workflow's `run:`, install [zed-kakehashi](https://github.com/radiosilence/zed-kakehashi).
+Zed looks for the program on the `PATH` of your login shell. Give the path that `which bash-ls-rs` prints if it does not find it, or if a project has a file or folder called `bash-ls-rs` at its top, which Zed would take instead.
+
+Zed keeps the name `bash-language-server` in its menus; the version shown there tells the two apart. Parameter hints and colours by meaning are off in Zed by default, and the `languages` part turns them on.
 
 ### Helix
 
