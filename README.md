@@ -2,6 +2,31 @@
 
 A language server for bash: completion, hover, navigation, renaming, [ShellCheck](https://www.shellcheck.net) diagnostics and fixes, and formatting with [shfmt](https://github.com/mvdan/sh). It is a port of [bash-language-server](https://github.com/bash-lsp/bash-language-server) to Rust, takes the same settings, and does more with what it knows about a script.
 
+## Why use it
+
+ShellCheck reads one script and knows bash very well. This server also knows your project: which functions there are, what they take, which script has them, and what mise can run. It uses that as you type:
+
+```bash
+announce() {
+  local what=${1:?} where=${2:?}
+  echo "$what, $where"
+}
+
+announce hello            # `announce` fails without `where`.
+announce hello world now  # `announce` takes 2 arguments, and ignores this.
+anounce hello world       # Nothing here is called `anounce`. Did you mean `announce`?
+```
+
+- **You see what a function takes.** The calls above are shown as `announce what: hello where: world`, though bash has no named parameters.
+- **You can call what you have not sourced.** Choose a function from another script and the `source` line is added.
+- **You can change a script without breaking it.** Rename a function in every script that calls it, extract one from a few lines, or move a file and have what sources it follow.
+- **Warnings keep up with you.** ShellCheck starts at once rather than after half a second, so the first findings in a short script take 38 ms instead of 543.
+- **It is one small binary.** There is no Node to install. It starts in 4 ms and takes 12 MB of memory, against 176 ms and 230 MB.
+
+It would rather say nothing than be wrong: where `eval`, or a `source` it cannot follow, could make a call right after all, it does not report it.
+
+If you use bash-language-server, your settings work as they are. [Speed](#speed) and [Capabilities](#capabilities) compare the two in full.
+
 ## Quick start
 
 ```sh
@@ -33,31 +58,6 @@ Then have your editor run `bash-ls-rs start`. In Zed, that is these settings:
 [Editors](#editors) has more on Zed, including shell inside YAML and other files, and the settings for Helix. Anywhere else, use it where you would `bash-language-server`.
 
 Diagnostics need `shellcheck` on the `PATH` and formatting needs `shfmt`; the rest works without them.
-
-## Why use it
-
-ShellCheck reads one script and knows bash very well. This server also knows your project: which functions there are, what they take, which script has them, and what mise can run. It uses that as you type:
-
-```bash
-announce() {
-  local what=${1:?} where=${2:?}
-  echo "$what, $where"
-}
-
-announce hello            # `announce` fails without `where`.
-announce hello world now  # `announce` takes 2 arguments, and ignores this.
-anounce hello world       # Nothing here is called `anounce`. Did you mean `announce`?
-```
-
-- **You see what a function takes.** The calls above are shown as `announce what: hello where: world`, though bash has no named parameters.
-- **You can call what you have not sourced.** Choose a function from another script and the `source` line is added.
-- **You can change a script without breaking it.** Rename a function in every script that calls it, extract one from a few lines, or move a file and have what sources it follow.
-- **Warnings keep up with you.** ShellCheck starts at once rather than after half a second, so the first findings in a short script take 38 ms instead of 543.
-- **It is one small binary.** There is no Node to install. It starts in 4 ms and takes 12 MB of memory, against 176 ms and 230 MB.
-
-It would rather say nothing than be wrong: where `eval`, or a `source` it cannot follow, could make a call right after all, it does not report it.
-
-If you use bash-language-server, your settings work as they are. [Speed](#speed) and [Capabilities](#capabilities) compare the two in full.
 
 ## What it does
 
