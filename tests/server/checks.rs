@@ -580,6 +580,19 @@ fn a_source_line_goes_above_a_change_of_folder() {
     let finding = json!({ "range": { "start": at, "end": at } });
     let sourced = project.fixed("a.sh", text, &finding, "Source log.sh");
     assert!(sourced.contains(". ./env.sh\nsource "), "{sourced}");
+
+    // Nor does a function, until it is called.
+    let text = "#!/bin/bash\nset -e\nenter() { cd /srv; }\ngo() { enter; }\ngo\n. ./env.sh\nannounce hello\n";
+    for (text, before) in [
+        (text.to_owned(), "set -e\n\nsource "),
+        (text.replace("\ngo\n", "\n"), ". ./env.sh\nsource "),
+    ] {
+        project.client.change(&uri, json!([{ "text": text }]));
+        let at = position(&text, text.find("announce").unwrap() + 2);
+        let finding = json!({ "range": { "start": at, "end": at } });
+        let sourced = project.fixed("a.sh", &text, &finding, "Source log.sh");
+        assert!(sourced.contains(before), "{sourced}");
+    }
 }
 
 #[test]

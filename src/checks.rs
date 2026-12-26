@@ -867,12 +867,32 @@ pub struct Place {
 /// Where to source what the command at `point` needs.
 pub fn place(document: &Document, point: Point) -> Option<Place> {
     let top = syntax::named_children(document.root());
+    // The functions that change folder, themselves or by calling another that does.
+    let mut movers: HashSet<&str> = HashSet::from(["cd", "pushd", "popd"]);
+    loop {
+        let known = movers.len();
+        for function in top
+            .iter()
+            .filter(|node| node.kind() == "function_definition")
+        {
+            if let (Some(name), Some(body)) = (
+                function.child_by_field_name("name"),
+                function.child_by_field_name("body"),
+            ) && changes_folder(body, document, &movers)
+            {
+                movers.insert(document.source(name));
+            }
+        }
+        if movers.len() == known {
+            break;
+        }
+    }
     let before: Vec<Node> = top
         .iter()
         .copied()
         .take_while(|node| node.end_position().row < point.row)
         // The path may be relative to the folder the script starts in.
-        .take_while(|node| !changes_folder(*node, document))
+        .take_while(|node| !changes_folder(*node, document, &movers))
         .collect();
     let runs = |node: &Node, names: &[&str]| {
         node.kind() == "command"
@@ -938,12 +958,12 @@ fn last_directive(document: &Document, rows: std::ops::Range<usize>) -> Option<u
     })
 }
 
-fn changes_folder(statement: Node, document: &Document) -> bool {
+fn changes_folder(statement: Node, document: &Document, movers: &HashSet<&str>) -> bool {
     let mut changes = false;
     syntax::walk(statement, |node, _| {
         changes |= node.kind() == "command"
             && functions::command_name(node)
-                .is_some_and(|name| matches!(document.source(name), "cd" | "pushd" | "popd"));
+                .is_some_and(|name| movers.contains(document.source(name)));
         // In these it is only for a while, or for later.
         !changes
             && !matches!(
