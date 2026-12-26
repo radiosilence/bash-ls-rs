@@ -1,7 +1,7 @@
 //! What can be typed at a position.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use lsp_types::{
@@ -41,10 +41,11 @@ pub struct Data {
 }
 
 /// Builtins that are given the names of variables.
-const TAKES_NAMES: [&str; 10] = [
+const TAKES_NAMES: [&str; 11] = [
     "declare",
     "export",
     "getopts",
+    "let",
     "local",
     "mapfile",
     "read",
@@ -86,8 +87,8 @@ const VARIABLES: [&str; 28] = [
     "USER",
 ];
 
-/// A folder with more than this is not one whose files are typed by name.
-const MOST_FILES: usize = 5000;
+/// More files than this are not worth showing: the editor asks again once more is typed.
+const MOST_FILES: usize = 1000;
 
 /// An option being typed, whose completions take a program to find.
 pub struct Options {
@@ -96,9 +97,22 @@ pub struct Options {
     range: Range,
 }
 
+/// A path being typed, whose completions are on a disk that can be slow.
+pub struct Paths {
+    folders: Vec<PathBuf>,
+    begins: String,
+    quoted: bool,
+    only: Files,
+    range: Range,
+}
+
+#[derive(Default)]
 pub struct Completions {
     pub items: Vec<CompletionItem>,
     pub options: Option<Options>,
+    pub paths: Option<Paths>,
+    /// Whether there is more to offer once more is typed.
+    pub is_partial: bool,
 }
 
 fn item(label: &str, kind: CompletionItemKind, source: Source) -> CompletionItem {
@@ -118,28 +132,28 @@ pub fn complete(
     position: Position,
     is_bash: bool,
 ) -> Completions {
-    let nothing = Completions {
-        items: Vec::new(),
-        options: None,
-    };
     let Some(document) = workspace.document(uri) else {
-        return nothing;
+        return Completions::default();
     };
     if let Some(items) = tasks_wanted(uri, document, position) {
         return Completions {
             items,
-            options: None,
+            ..Completions::default()
         };
     }
     let point = document.point(position);
     let Some(Typing { start, place }) = typing::at(document, point) else {
-        return nothing;
+        return Completions::default();
     };
     let line = document.line(point.row).unwrap_or_default();
     let typed = line.get(start..point.column).unwrap_or_default();
     let rest = line.get(point.column..).unwrap_or_default();
     if typed.is_empty() && rest.starts_with(|next: char| !" )}\"'`;".contains(next)) {
-        return nothing;
+        return Completions::default();
+    }
+    // `{` asks for completions because of `${`.
+    if typed == "{" {
+        return Completions::default();
     }
 
     let mut items = compared(workspace, uri, document, position);
@@ -169,9 +183,9 @@ pub fn complete(
     let unasked = (typed.is_empty() && place != Place::Variable).then_some("");
     let ready = |items| Completions {
         items,
-        options: None,
+        ..Completions::default()
     };
-    let files = |quoted, only| files(workspace, uri, document, (point, typed), quoted, only);
+    let paths = |typed, quoted, only| paths(workspace, uri, document, (point, typed), quoted, only);
     let (words, quoted) = match place {
         Place::Variable | Place::Arithmetic => {
             items.extend(declared(&[Kind::Variable], unasked));
@@ -186,10 +200,12 @@ pub fn complete(
             return ready(items);
         }
         Place::Value { quoted } => {
-            items.extend(files(quoted, Files::Any));
-            return ready(items);
+            return Completions {
+                paths: paths(typed, quoted, Files::Any),
+                ..ready(items)
+            };
         }
-        Place::Command => (Vec::new(), false),
+        Place::Command { quoted } => (Vec::new(), quoted),
         Place::Argument { words, quoted } => (words, quoted),
     };
     // A function of the script's own goes before a program of the same name.
@@ -209,8 +225,10 @@ pub fn complete(
             return ready(items);
         }
         if typed.contains('/') {
-            items.extend(files(quoted, Files::Any));
-            return ready(items);
+            return Completions {
+                paths: paths(typed, quoted, Files::Any),
+                ..ready(items)
+            };
         }
         // Setting a variable begins with its name.
         let kinds = [Kind::Function, Kind::Variable];
@@ -226,12 +244,31 @@ pub fn complete(
             items.extend((others.into_iter()).filter(|item| !known.contains(&item.label)));
         }
         items.extend(shell_words(programs, snippets, typed));
-        return ready(items);
+        return Completions {
+            is_partial: typed.is_empty(),
+            ..ready(items)
+        };
     }
 
     let name = words.first().map(String::as_str).unwrap_or_default();
-    if TAKES_NAMES.contains(&name) && !is_own && !typed.starts_with('-') {
-        items.extend(declared(&[Kind::Variable], unasked));
+    let names_variable = match name {
+        "for" | "select" => words.len() == 1,
+        "printf" | "test" | "[" | "[[" => words.last().is_some_and(|word| word == "-v"),
+        _ => TAKES_NAMES.contains(&name),
+    };
+    if ["case", "for", "select"].contains(&name) && words.len() == 2 {
+        if "in".starts_with(typed) {
+            items.push(CompletionItem {
+                sort_text: Some("in".into()),
+                ..item("in", CompletionItemKind::KEYWORD, Source::Reserved)
+            });
+        }
+        return ready(items);
+    }
+    if names_variable && !is_own && !typed.starts_with('-') {
+        // bash-language-server knows no variable here either.
+        let after = ["for", "let", "select"].contains(&name).then_some("");
+        items.extend(declared(&[Kind::Variable], unasked.or(after)));
         return ready(items);
     }
     let range = |typed: &str| {
@@ -266,7 +303,13 @@ pub fn complete(
             word: typed.to_owned(),
             range: range(typed),
         });
-        return Completions { items, options };
+        return Completions {
+            options,
+            ..ready(items)
+        };
+    }
+    if only == Files::Perhaps && value.is_empty() {
+        only = Files::None;
     }
     if only == Files::None && value.contains('/') {
         only = Files::Any;
@@ -274,15 +317,10 @@ pub fn complete(
     if !typed.is_empty() {
         items.extend(declared(&[Kind::Function], Some("~")));
     }
-    items.extend(self::files(
-        workspace,
-        uri,
-        document,
-        (point, value),
-        quoted,
-        only,
-    ));
-    ready(items)
+    Completions {
+        paths: paths(value, quoted, only),
+        ..ready(items)
+    }
 }
 
 /// What the shell itself knows and the programs there are, after what the scripts declare.
@@ -325,29 +363,26 @@ fn shell_words(programs: &Programs, snippets: bool, typed: &str) -> Vec<Completi
     items
 }
 
-/// The files that `typed` begins the path of. A script is most often run from its own folder or
-/// from the top of its project, so a path is looked for from both.
-fn files(
+/// Where the files are that `typed` begins the path of. A script is most often run from its own
+/// folder or from the top of its project, so a path is looked for from both.
+fn paths(
     workspace: &Workspace,
     uri: &Url,
     document: &Document,
     (point, typed): (Point, &str),
     quoted: bool,
     only: Files,
-) -> Vec<CompletionItem> {
+) -> Option<Paths> {
     if only == Files::None
         || typed.starts_with('-')
         || typed.contains(['$', '`', '\\', '"', '\'', '*'])
     {
-        return Vec::new();
+        return None;
     }
-    let (folder, begins) = typed
-        .rsplit_once('/')
-        .map_or(("", typed), |(folder, begins)| {
-            (&typed[..folder.len() + 1], begins)
-        });
+    let begins = typed.rsplit('/').next().unwrap_or_default();
+    let folder = &typed[..typed.len() - begins.len()];
     if quoted && folder.starts_with('~') {
-        return Vec::new();
+        return None;
     }
     let script = uri.to_file_path().ok();
     let own = script.as_deref().and_then(Path::parent);
@@ -360,33 +395,53 @@ fn files(
         column: point.column - begins.len(),
         ..point
     };
-    let range = Range::new(document.position(start), document.position(point));
-    let mut found = BTreeMap::new();
-    for root in roots {
-        let entries = std::fs::read_dir(root.join(sourcing::untilde(folder)));
-        for entry in entries.into_iter().flatten().flatten().take(MOST_FILES) {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if !name.starts_with(begins)
-                || (name.starts_with('.') && !begins.starts_with('.'))
-                || name.contains(char::is_control)
-            {
-                continue;
-            }
-            // Followed, as a link to a folder is one.
-            let is_folder = entry.path().is_dir();
-            if is_folder || only == Files::Any {
-                found.entry(name).or_insert(is_folder);
+    Some(Paths {
+        folders: (roots.iter())
+            .map(|root| root.join(sourcing::untilde(folder)))
+            .collect(),
+        begins: begins.to_owned(),
+        quoted,
+        only,
+        range: Range::new(document.position(start), document.position(point)),
+    })
+}
+
+impl Paths {
+    /// The files, and whether there are more. Reads the disk.
+    pub fn items(&self) -> (Vec<CompletionItem>, bool) {
+        let begins = &self.begins;
+        let mut found = BTreeMap::new();
+        let mut is_partial = false;
+        for folder in &self.folders {
+            let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            for entry in entries {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !name.starts_with(begins)
+                    || (name.starts_with('.') && !begins.starts_with('.'))
+                    || name.contains(char::is_control)
+                {
+                    continue;
+                }
+                if found.len() == MOST_FILES {
+                    is_partial = true;
+                    break;
+                }
+                let is_folder = match entry.file_type() {
+                    // Followed, as a link to a folder is one.
+                    Ok(kind) if kind.is_symlink() => entry.path().is_dir(),
+                    kind => kind.is_ok_and(|kind| kind.is_dir()),
+                };
+                if is_folder || self.only != Files::Folders {
+                    found.entry(name).or_insert(is_folder);
+                }
             }
         }
-    }
-    found
-        .into_iter()
-        .filter_map(|(name, is_folder)| {
+        let items = found.into_iter().filter_map(|(name, is_folder)| {
             let is_plain =
                 |character: char| character.is_alphanumeric() || "_-./:@%+,".contains(character);
-            let text = if quoted {
+            let text = if self.quoted {
                 (!name.contains(['$', '`', '\\', '"', '\''])).then(|| name.clone())?
             } else {
                 name.chars()
@@ -405,11 +460,12 @@ fn files(
             };
             Some(CompletionItem {
                 sort_text: Some(format!("}}{name}")),
-                text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(range, text))),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(self.range, text))),
                 ..item(&name, kind, Source::Option)
             })
-        })
-        .collect()
+        });
+        (items.collect(), is_partial)
+    }
 }
 
 /// The values of the variable that what is typed is compared to.

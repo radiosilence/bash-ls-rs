@@ -1064,14 +1064,32 @@ impl Server {
             position,
             is_bash,
         );
-        let mut items = found.items;
-        match found.options {
-            None => reply.send(items),
-            Some(options) => reply.later(move |reply| {
-                items.extend(options.items());
+        let answer = |reply: &Reply, items, is_partial| {
+            if is_partial {
+                reply.send(CompletionList {
+                    is_incomplete: true,
+                    items,
+                });
+            } else {
                 reply.send(items);
-            }),
+            }
+        };
+        if found.options.is_none() && found.paths.is_none() {
+            return answer(&reply, found.items, found.is_partial);
         }
+        reply.later(move |reply| {
+            let mut items = found.items;
+            let mut is_partial = found.is_partial;
+            if let Some(options) = found.options {
+                items.extend(options.items());
+            }
+            if let Some(paths) = found.paths {
+                let (files, has_more) = paths.items();
+                items.extend(files);
+                is_partial |= has_more;
+            }
+            answer(reply, items, is_partial);
+        });
     }
 
     /// Fills in the documentation of the one item the editor shows it for.

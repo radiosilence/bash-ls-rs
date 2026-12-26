@@ -61,7 +61,34 @@ pub enum Files {
     Any,
     #[serde(rename = "d")]
     Folders,
+    /// The description does not say, so a file is only a guess.
+    #[serde(skip)]
+    Perhaps,
 }
+
+/// Commands whose arguments are only folders. For others, as `git add`, the descriptions say so
+/// where a file would do.
+const FOLDERS: [&str; 4] = ["cd", "mkdir", "pushd", "rmdir"];
+
+/// Commands that run another and are not described as such: how many arguments come before it, and
+/// which options have a value.
+const RUNS: [(&str, usize, &[&str]); 12] = [
+    ("caffeinate", 0, &["-t", "-w"]),
+    ("chronic", 0, &[]),
+    ("doas", 0, &["-C", "-u"]),
+    ("ionice", 0, &["-c", "-n", "-p"]),
+    ("nice", 0, &["-n", "--adjustment"]),
+    ("nohup", 0, &[]),
+    ("setsid", 0, &[]),
+    ("stdbuf", 0, &["-e", "-i", "-o"]),
+    ("strace", 0, &["-e", "-o", "-p", "-s", "-u"]),
+    ("time", 0, &["-f", "-o"]),
+    ("timeout", 1, &["-k", "-s", "--kill-after", "--signal"]),
+    ("watch", 0, &["-n", "--interval"]),
+];
+
+/// Commands that are told the names of others.
+const NAMES: [&str; 3] = ["type", "whereis", "which"];
 
 /// What can come next in a command.
 #[derive(Debug, PartialEq)]
@@ -100,11 +127,43 @@ impl Commands {
                 return Some(Next::Command);
             };
             let name = name.rsplit('/').next()?;
+            if name == "find"
+                && let Some(at) = (rest.iter())
+                    .rposition(|word| ["-exec", "-execdir", "-ok", "-okdir"].contains(&&**word))
+                && !rest[at..].iter().any(|word| word == ";")
+            {
+                words = &rest[at + 1..];
+                continue;
+            }
+            let runs = RUNS.iter().find(|(runs, ..)| *runs == name);
+            if let Some((_, before, valued)) = runs {
+                let mut before = *before;
+                let mut has_value = false;
+                for (at, word) in rest.iter().enumerate() {
+                    if std::mem::take(&mut has_value) {
+                    } else if word.starts_with('-') {
+                        has_value = valued.contains(&&**word);
+                    } else if before > 0 {
+                        before -= 1;
+                    } else {
+                        words = &rest[at..];
+                        continue 'command;
+                    }
+                }
+                if has_value || before > 0 {
+                    return Some(Next::nothing());
+                }
+            }
+            if (runs.is_some() || NAMES.contains(&name)) && !typed.starts_with('-') {
+                return Some(Next::Command);
+            }
             let command = self.read(name)?;
             let mut path = vec![&*command];
             let mut given = 0;
             let mut waiting: &[Argument] = &[];
             let mut only_arguments = false;
+            // Whether every option so far is described.
+            let mut is_known = true;
             for (at, word) in rest.iter().enumerate() {
                 if let [next, others @ ..] = waiting {
                     waiting = others;
@@ -120,7 +179,13 @@ impl Commands {
                 if !only_arguments && word.len() > 1 && word.starts_with('-') {
                     // `--name=value` brings its own.
                     if !word.contains('=') {
-                        waiting = flag(&path, word).map_or(&[], |flag| &flag.arguments);
+                        // In `-xf`, a value is for the last.
+                        let last = word.chars().next_back().map(|last| format!("-{last}"));
+                        let bundled = last.filter(|_| !word.starts_with("--"));
+                        let known = flag(&path, word)
+                            .or_else(|| bundled.and_then(|last| flag(&path, &last)));
+                        waiting = known.map_or(&[], |flag| &flag.arguments);
+                        is_known &= known.is_some();
                     }
                     continue;
                 }
@@ -178,12 +243,25 @@ impl Commands {
                     found.extend(names.map(|name| (name.clone(), child.said.clone())));
                 }
             }
-            return Some(match here.argument(given) {
+            let is_subcommand = given == 0 && is_known && !here.subcommands.is_empty();
+            let next = match here.argument(given) {
                 Some(argument) => argument.wanted(typed, found),
                 None => Next::Words {
                     words: found,
-                    files: Files::None,
+                    files: Files::Perhaps,
                 },
+            };
+            return Some(match next {
+                Next::Words { words, files } => Next::Words {
+                    files: match files {
+                        Files::Perhaps if is_subcommand => Files::None,
+                        Files::Folders if !FOLDERS.contains(&name) => Files::Any,
+                        _ if FOLDERS.contains(&name) => Files::Folders,
+                        _ => files,
+                    },
+                    words,
+                },
+                Next::Command => next,
             });
         }
     }
@@ -213,15 +291,14 @@ impl Command {
 impl Argument {
     fn wanted(&self, typed: &str, mut words: Vec<(String, String)>) -> Next {
         let choices = self.choices.iter();
-        words.extend(
-            choices
-                .filter(|choice| choice.starts_with(typed))
-                .map(|choice| (choice.clone(), String::new())),
-        );
-        Next::Words {
-            words,
-            files: self.files,
-        }
+        let choices: Vec<_> = choices.filter(|choice| choice.starts_with(typed)).collect();
+        let files = match self.files {
+            Files::None if choices.is_empty() => Files::Perhaps,
+            files => files,
+        };
+        let choices = choices.into_iter();
+        words.extend(choices.map(|choice| (choice.clone(), String::new())));
+        Next::Words { words, files }
     }
 }
 
@@ -278,7 +355,32 @@ mod tests {
     fn files_and_commands_are_told_apart() {
         assert_eq!(wanted("cat a").unwrap(), (vec![], Files::Any));
         assert_eq!(wanted("cat a b").unwrap(), (vec![], Files::Any));
-        for line in ["sudo gi", "env gi", "env A=1 gi", "xargs gi"] {
+        for line in [
+            "git rm a",
+            "git diff -- a",
+            "python3 a",
+            "touch a",
+            "tar -xf a",
+        ] {
+            let files = wanted(line).unwrap().1;
+            assert!(matches!(files, Files::Any | Files::Perhaps), "{line}");
+        }
+        assert_eq!(wanted("git add a").unwrap().1, Files::Any);
+        assert_eq!(wanted("cd a").unwrap().1, Files::Folders);
+        assert_eq!(wanted("git li").unwrap().1, Files::None);
+        assert_eq!(wanted("timeout a").unwrap(), (vec![], Files::None));
+        for line in [
+            "sudo gi",
+            "env gi",
+            "env A=1 gi",
+            "xargs gi",
+            "nohup gi",
+            "timeout -s KILL 5 gi",
+            "nice -n 5 gi",
+            "sudo nice gi",
+            "find . -exec gi",
+            "which gi",
+        ] {
             assert_eq!(wanted(line).unwrap().0, ["a command"], "{line}");
         }
         assert_eq!(wanted("no-such-command a"), None);

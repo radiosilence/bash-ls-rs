@@ -1,7 +1,8 @@
 //! Where in a command something is being typed.
 //!
 //! The tree cannot be asked: a command that is half typed is often broken syntax. So this reads the
-//! line up to the cursor, and asks the tree only what the line begins inside of.
+//! text up to the cursor, from the line that begins the string or substitution the cursor's line
+//! begins inside of, which is all the tree is asked.
 
 use tree_sitter::Point;
 
@@ -18,7 +19,7 @@ pub struct Typing {
 #[derive(Debug, PartialEq)]
 pub enum Place {
     /// The name of a command.
-    Command,
+    Command { quoted: bool },
     /// A variable's name, after `$` or `${`.
     Variable,
     /// A variable's name in arithmetic, which needs no `$`.
@@ -33,6 +34,9 @@ pub enum Place {
 const LEADING: [&str; 11] = [
     "!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc",
 ];
+
+/// Builtins whose arguments can be assignments.
+const DECLARES: [&str; 5] = ["declare", "export", "local", "readonly", "typeset"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -50,7 +54,10 @@ struct Frame {
     words: Vec<String>,
     /// Where the word being read starts.
     word: Option<usize>,
+    /// `$` for `$'…'`, in which a backslash escapes.
     quote: Option<char>,
+    /// How many `case`s, or parentheses of arithmetic, are open.
+    open: usize,
     /// Whether the next word is a file, after `>`.
     redirects: bool,
 }
@@ -63,6 +70,7 @@ impl Frame {
             words: Vec::new(),
             word: None,
             quote: None,
+            open: 0,
             redirects: false,
         }
     }
@@ -75,10 +83,28 @@ impl Frame {
         if std::mem::take(&mut self.redirects) {
             return;
         }
-        let leads = self.words.is_empty() && (LEADING.contains(&word) || assigned(word).is_some());
-        if !leads {
-            self.words.push(word.replace(['"', '\'', '\\'], ""));
+        let is_first = self.words.is_empty();
+        if is_first && word == "case" {
+            self.open += 1;
+        } else if is_first && word == "esac" {
+            self.open = self.open.saturating_sub(1);
         }
+        if word == "{" && self.words.first().is_some_and(|first| first == "function") {
+            self.words.clear();
+            return;
+        }
+        // `-p` is what `time` takes.
+        let leads = LEADING.contains(&word) || word == "-p" || assigned(word).is_some();
+        if !(is_first && leads) {
+            self.words.push(word.replace(['"', '\'', '\\', '\n'], ""));
+        }
+    }
+
+    /// Begins another command.
+    fn end_command(&mut self) {
+        self.word = None;
+        self.words.clear();
+        self.redirects = false;
     }
 }
 
@@ -102,66 +128,85 @@ fn in_name(character: char) -> bool {
 
 /// What is being typed at `point`; `None` where nothing can be suggested, as in a comment.
 pub fn at(document: &Document, point: Point) -> Option<Typing> {
-    // A line that ends in `\` goes on in the next.
     let mut first = point.row;
-    while first > 0 && document.line(first - 1)?.ends_with('\\') {
-        first -= 1;
+    let mut is_text = false;
+    loop {
+        let start = Point {
+            row: first,
+            column: 0,
+        };
+        let begins = document.node_at(start);
+        let around = begins
+            .into_iter()
+            .flat_map(|node| std::iter::once(node).chain(syntax::ancestors(node)));
+        let mut from = first;
+        for node in around {
+            match node.kind() {
+                "heredoc_body" => {
+                    let begins = node.parent().map(syntax::children).unwrap_or_default();
+                    let is_raw = (begins.iter())
+                        .filter(|part| part.kind() == "heredoc_start")
+                        .any(|part| document.source(*part).starts_with(['\'', '"', '\\']));
+                    if is_raw {
+                        return None;
+                    }
+                    is_text = true;
+                    break;
+                }
+                "string"
+                | "raw_string"
+                | "ansi_c_string"
+                | "command_substitution"
+                | "process_substitution"
+                | "array" => from = from.min(node.start_position().row),
+                _ => {}
+            }
+        }
+        if !is_text && from > 0 && is_continued(document, from - 1) {
+            from -= 1;
+        }
+        if from == first {
+            break;
+        }
+        first = from;
     }
-    let mut line = String::new();
+    let mut text = String::new();
     for row in first..point.row {
-        line.push_str(document.line(row)?.strip_suffix('\\')?);
-        line.push(' ');
+        text.push_str(document.line(row)?);
+        text.push('\n');
     }
-    let before = line.len();
-    line.push_str(document.line(point.row)?.get(..point.column)?);
-
-    let begins = document.node_at(Point {
-        row: first,
-        column: 0,
-    });
-    let around = begins.and_then(|node| {
-        std::iter::once(node)
-            .chain(syntax::ancestors(node))
-            .filter(|node| {
-                // The text of a here-document begins on a line of its own.
-                node.start_position().row < first || node.kind() == "heredoc_body"
-            })
-            .map(|node| node.kind())
-            .find(|kind| {
-                matches!(
-                    *kind,
-                    "string" | "raw_string" | "heredoc_body" | "command_substitution" | "array"
-                )
-            })
-    });
-    let typing = read(&line, around)?;
+    let before = text.len();
+    text.push_str(document.line(point.row)?.get(..point.column)?);
+    let typing = read(&text, is_text)?;
     Some(Typing {
         start: typing.start.checked_sub(before)?,
         ..typing
     })
 }
 
-fn read(line: &str, around: Option<&str>) -> Option<Typing> {
-    let is_text = around == Some("heredoc_body");
-    let mut frames = vec![Frame::new(
-        if around == Some("array") {
-            Kind::Array
-        } else {
-            Kind::Commands
-        },
-        0,
-    )];
-    if let Some(quote) = match around {
-        Some("string" | "heredoc_body") => Some('"'),
-        Some("raw_string") => Some('\''),
-        _ => None,
-    } {
-        let frame = &mut frames[0];
-        // Some command came before it.
-        frame.words.push(String::new());
-        frame.word = Some(0);
-        frame.quote = Some(quote);
+/// Whether a line ends in a `\` that joins the next to it.
+fn is_continued(document: &Document, row: usize) -> bool {
+    let line = document.line(row).unwrap_or_default();
+    let slashes = line.len() - line.trim_end_matches('\\').len();
+    let is_comment = || {
+        let last = Point {
+            row,
+            column: line.len() - 1,
+        };
+        document
+            .node_at(last)
+            .is_some_and(|node| node.kind() == "comment")
+    };
+    slashes % 2 == 1 && !is_comment()
+}
+
+fn read(line: &str, is_text: bool) -> Option<Typing> {
+    let mut frames = vec![Frame::new(Kind::Commands, 0)];
+    if is_text {
+        frames[0].quote = Some('"');
     }
+    // The words that end the here-documents that begin on this line.
+    let mut documents: Vec<&str> = Vec::new();
     let mut characters = line.char_indices().peekable();
     while let Some((at, character)) = characters.next() {
         let depth = frames.len();
@@ -174,12 +219,24 @@ fn read(line: &str, around: Option<&str>) -> Option<Typing> {
             continue;
         }
         if character == '\\' {
-            frame.word.get_or_insert(at);
-            characters.next();
+            if characters.next().is_some_and(|(_, next)| next != '\n') {
+                frame.word.get_or_insert(at);
+            }
+            continue;
+        }
+        if frame.quote == Some('$') {
+            if character == '\'' {
+                frame.quote = None;
+            }
             continue;
         }
         if character == '$' {
             frame.word.get_or_insert(at);
+            if frame.quote.is_none() && rest.starts_with('\'') {
+                characters.next();
+                frame.quote = Some('$');
+                continue;
+            }
             let opens = [
                 ("((", Kind::Arithmetic),
                 ("(", Kind::Commands),
@@ -220,9 +277,14 @@ fn read(line: &str, around: Option<&str>) -> Option<Typing> {
                 continue;
             }
             Kind::Arithmetic => {
-                if character == ')' && rest.starts_with(')') {
-                    characters.next();
-                    frames.pop();
+                match character {
+                    '(' => frame.open += 1,
+                    ')' if frame.open > 0 => frame.open -= 1,
+                    ')' if rest.starts_with(')') => {
+                        characters.next();
+                        frames.pop();
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -233,14 +295,40 @@ fn read(line: &str, around: Option<&str>) -> Option<Typing> {
                 frame.word.get_or_insert(at);
                 frame.quote = Some('\'');
             }
-            ' ' | '\t' => frame.end_word(line, at),
-            '#' if frame.word.is_none() => return None,
+            ' ' | '\t' | '\r' => frame.end_word(line, at),
+            '\n' => {
+                frame.end_word(line, at);
+                if frame.kind != Kind::Array {
+                    frame.end_command();
+                }
+                for end in documents.drain(..) {
+                    loop {
+                        let start = characters.peek()?.0;
+                        let said = line[start..].split('\n').next()?;
+                        // Without the line's end, the cursor is in the here-document.
+                        line.get(start + said.len()..)
+                            .filter(|rest| !rest.is_empty())?;
+                        characters.nth(said.chars().count());
+                        if said.trim_start_matches('\t') == end {
+                            break;
+                        }
+                    }
+                }
+            }
+            '#' if frame.word.is_none() => loop {
+                match characters.peek() {
+                    None => return None,
+                    Some((_, '\n')) => break,
+                    Some(_) => {
+                        characters.next();
+                    }
+                }
+            },
             // `2>&1` and `&>file` end no command.
             '&' if rest.starts_with('>') || line[..at].ends_with('>') => {}
             ';' | '&' | '|' => {
-                frame.word = None;
-                frame.words.clear();
-                frame.redirects = false;
+                frame.end_word(line, at);
+                frame.end_command();
             }
             '(' if frame
                 .word
@@ -252,18 +340,37 @@ fn read(line: &str, around: Option<&str>) -> Option<Typing> {
                 characters.next();
                 frames.push(Frame::new(Kind::Arithmetic, at + 2));
             }
+            // The body of the function follows.
+            '(' if rest.starts_with(')') => {
+                characters.next();
+                frame.end_command();
+            }
+            // `(a)` can be a pattern of a `case`.
+            '(' if frame.open > 0
+                && frame.word.is_none()
+                && frame.words.last().is_none_or(|last| last == "in") => {}
             '(' => {
-                // A subshell, `<(` or the parentheses of a function.
+                if std::mem::take(&mut frame.redirects) {
+                    // `<(` is a word of the command it is in.
+                    frame.words.push(String::new());
+                }
                 frame.word = None;
                 frames.push(Frame::new(Kind::Commands, at + 1));
             }
-            ')' if depth > 1 => {
+            ')' if depth > 1 && (frame.kind == Kind::Array || frame.open == 0) => {
                 frames.pop();
             }
             // After a pattern of a `case`.
-            ')' => {
-                frame.word = None;
-                frame.words.clear();
+            ')' => frame.end_command(),
+            '<' if rest.starts_with('<') && !rest.starts_with("<<") => {
+                frame.end_word(line, at);
+                let after = rest[1..].trim_start_matches('-').trim_start_matches(' ');
+                let length = after
+                    .find(|character: char| " \t\n;|&()<>".contains(character))
+                    .unwrap_or(after.len());
+                documents.push(after[..length].trim_matches(['"', '\'', '\\']));
+                let past = line.len() - after.len() + length;
+                while characters.next_if(|(next, _)| *next < past).is_some() {}
             }
             '<' | '>' => {
                 if frame.word.is_some_and(|start| {
@@ -283,41 +390,53 @@ fn read(line: &str, around: Option<&str>) -> Option<Typing> {
     let frame = frames.pop()?;
     let end = line.len();
     let name = line.trim_end_matches(in_name).len();
+    let is_raw = matches!(frame.quote, Some('\'' | '$'));
+    let expands = !is_raw && line[..name].ends_with('$') && !line[..name].ends_with("\\$");
+    let variable = |place| Some(Typing { start: name, place });
     match frame.kind {
         Kind::Braces => {
             let inside = &line[frame.from..];
-            let start = frame.from + inside.len() - inside.trim_start_matches(['#', '!']).len();
-            return line[start..].chars().all(in_name).then_some(Typing {
-                start,
-                place: Place::Variable,
+            let named = inside.trim_start_matches(['#', '!']);
+            if named.chars().all(in_name) {
+                return Some(Typing {
+                    start: end - named.len(),
+                    place: Place::Variable,
+                });
+            }
+            if expands && name > frame.from {
+                return variable(Place::Variable);
+            }
+            // An index, or where `${x:from:length}` begins.
+            let is_number = inside.rfind('[') > inside.rfind(']')
+                || inside.split_once(':').is_some_and(|(before, after)| {
+                    before.chars().all(in_name) && !after.starts_with(['-', '=', '+', '?'])
+                });
+            return is_number.then_some(Typing {
+                start: name,
+                place: Place::Arithmetic,
             });
         }
         Kind::Arithmetic => {
-            let is_variable = line[..name].ends_with('$');
-            return Some(Typing {
-                start: name,
-                place: if is_variable {
-                    Place::Variable
-                } else {
-                    Place::Arithmetic
-                },
+            return variable(if expands {
+                Place::Variable
+            } else {
+                Place::Arithmetic
             });
         }
         Kind::Commands | Kind::Backticks | Kind::Array => {}
     }
     let mut start = frame.word.unwrap_or(end);
-    let is_raw = frame.quote == Some('\'');
-    if !is_raw && name > start && line[..name].ends_with('$') && !line[..name].ends_with("\\$") {
-        return Some(Typing {
-            start: name,
-            place: Place::Variable,
-        });
+    if expands && name > start {
+        return variable(Place::Variable);
     }
-    if is_text {
+    if is_text && frames.is_empty() {
         return None;
     }
     let is_command = frame.words.is_empty() && frame.kind != Kind::Array && !frame.redirects;
-    let value = is_command.then(|| assigned(&line[start..])).flatten();
+    let declares = (frame.words.first()).is_some_and(|name| DECLARES.contains(&name.as_str()));
+    let value = (is_command || declares)
+        .then(|| assigned(&line[start..]))
+        .flatten();
     start += value.unwrap_or(0);
     let quoted = frame.quote.is_some();
     if quoted && line[start..].starts_with(['"', '\'']) {
@@ -325,13 +444,13 @@ fn read(line: &str, around: Option<&str>) -> Option<Typing> {
     }
     let typed = &line[start..];
     // What is quoted and has a space is most often said rather than a name.
-    if quoted && typed.contains(' ') {
+    if quoted && typed.contains([' ', '\n']) {
         return None;
     }
     let place = if value.is_some() || frame.redirects || frame.kind == Kind::Array {
         Place::Value { quoted }
     } else if is_command {
-        Place::Command
+        Place::Command { quoted }
     } else {
         Place::Argument {
             words: frame.words,
@@ -381,9 +500,25 @@ mod tests {
             "case $a in\n  b) ",
             "echo a # b\n",
             "a 2>&1 | ",
+            "function f { ",
+            "function f() { ",
+            "f () { ",
+            "case $a in (b) ",
+            "x=$(case $a in b) ",
+            "time -p ",
+            "printf $'it\\'s' | ",
+            "# a \\\n",
+            "echo \\\\\n",
+            "x=\"$(\n  a\n)\" || ",
+            "x=(\n  a\n); ",
+            "x=$(cat <<E\nit's\nE\n) && ",
         ] {
             let found = typed(&format!("{before}gi"));
-            assert_eq!(found, Some((Place::Command, "gi".into())), "{before}");
+            assert_eq!(
+                found,
+                Some((Place::Command { quoted: false }, "gi".into())),
+                "{before}"
+            );
         }
         for (line, words) in [
             ("git ch", vec!["git"]),
@@ -393,9 +528,22 @@ mod tests {
             ("git \\\n  ch", vec!["git"]),
             ("A=1 git ch", vec!["git"]),
             ("x=$(git ch", vec!["git"]),
+            ("git -m \"a\nb\" ch", vec!["git", "-m", "ab"]),
+            ("diff <(a b) ch", vec!["diff", ""]),
         ] {
             assert_eq!(typed(line), Some((argument(&words), "ch".into())), "{line}");
         }
+    }
+
+    #[test]
+    fn a_here_document_can_run_commands() {
+        let place = |text| typed(text).map(|(place, _)| place);
+        let command = Some(Place::Command { quoted: false });
+        assert_eq!(place("cat <<E\n$(gi▮)\nE\n"), command);
+        assert_eq!(
+            place("cat <<E\na: $(git ch▮)\nE\n"),
+            Some(argument(&["git"]))
+        );
     }
 
     #[test]
@@ -407,10 +555,20 @@ mod tests {
             "echo ${#na",
             "\"a $na",
             "cat <<E\n$na▮\nE\n",
+            "cat <<E\n${1:-$na▮}\nE\n",
+            "echo \"${1:-$na",
+            "echo ${x#$na",
+            "echo ${a[$na",
         ] {
             assert_eq!(typed(line), Some((Place::Variable, "na".into())), "{line}");
         }
-        for line in ["((na", "echo $((1 + na"] {
+        for line in [
+            "((na",
+            "echo $((1 + na",
+            "echo $(( (a + (b * c)) + na",
+            "echo ${a[na",
+            "echo ${x:na",
+        ] {
             assert_eq!(
                 typed(line),
                 Some((Place::Arithmetic, "na".into())),
@@ -427,7 +585,7 @@ mod tests {
     #[test]
     fn files_and_values() {
         let value = Place::Value { quoted: false };
-        for line in ["a > ou", "a=ou", "a=(b ou", "a=(\n  ou"] {
+        for line in ["a > ou", "a=ou", "a=(b ou", "a=(\n  ou", "local a=ou"] {
             assert_eq!(
                 typed(line).map(|(place, _)| place),
                 Some(Place::Value { quoted: false }),
@@ -444,6 +602,7 @@ mod tests {
             "a # gi",
             "echo \"hello wor",
             "cat <<E\ngi▮\nE\n",
+            "cat <<'E'\n$na▮\nE\n",
             "echo ${a:-gi",
             "echo \"a\nb gi▮\"",
         ] {

@@ -327,7 +327,7 @@ fn offered(files: &[&str], scripts: &[&str]) -> Vec<Vec<String>> {
 
 #[test]
 fn what_is_offered_is_what_fits_where_it_is_typed() {
-    let files = ["config/prod.toml", "config/old/x", "read me.txt"];
+    let files = ["config/prod.toml", "config/old/x", "read me.txt", "lib.sh"];
     let offers = |script: &str| offered(&files, &[script]).remove(0);
     let known = "name=1\ngreet() { :; }\n";
     let after = |line: &str| offers(&format!("{known}{line}▮\n"));
@@ -343,6 +343,16 @@ fn what_is_offered_is_what_fits_where_it_is_typed() {
         ("cat <config/p", vec!["prod.toml"]),
         ("x=config/p", vec!["prod.toml"]),
         ("cat re", vec!["read me.txt"]),
+        ("git rm li", vec!["lib.sh"]),
+        ("git add li", vec!["lib.sh"]),
+        ("python3 li", vec!["lib.sh"]),
+        ("local x=li", vec!["lib.sh"]),
+        ("echo \"${1:-$na", vec!["name"]),
+        ("let na", vec!["name"]),
+        ("[[ -v na", vec!["name"]),
+        ("for na", vec!["name"]),
+        ("case $name i", vec!["in"]),
+        ("foo() {", vec![]),
         ("trap gre", vec!["greet"]),
         ("echo \"hello gre", vec![]),
         ("# gre", vec![]),
@@ -352,8 +362,33 @@ fn what_is_offered_is_what_fits_where_it_is_typed() {
     // The project's own come before the shell's and the system's.
     assert_eq!(after("gre").first().map(String::as_str), Some("greet"));
     assert!(!after("echo gr").contains(&"grep".into()));
+    assert!(after("nohup gre").contains(&"grep".into()));
     // A function is not the program it is named after.
     assert_eq!(offers("git() { :; }\ngit che▮\n"), Vec::<String>::new());
+}
+
+#[test]
+fn what_is_left_out_until_more_is_typed_is_said_to_be() {
+    let workspace = Workspace::new();
+    for number in 0..1100 {
+        workspace.write(&format!("many/file{number}"), "");
+    }
+    let uri = workspace.write("a.sh", "");
+    let mut client = workspace.client(json!({ "shellcheckPath": "" }));
+    client.open(&uri, "sudo \ncat many/\ncat many/file109\n\"./ma\n");
+    let mut ask = |line: u32, character: u32| {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+        });
+        client
+            .try_request("textDocument/completion", params)
+            .unwrap()
+    };
+    assert_eq!(ask(0, 5)["isIncomplete"], true);
+    assert_eq!(ask(1, 9)["isIncomplete"], true);
+    assert_eq!(ask(2, 16).as_array().unwrap().len(), 11);
+    assert_eq!(ask(3, 5)[0]["label"], "many");
 }
 
 #[test]

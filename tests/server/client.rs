@@ -75,8 +75,14 @@ impl Client {
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Value {
-        self.try_request(method, params)
-            .unwrap_or_else(|error| panic!("{method} failed: {error}"))
+        let mut result = self
+            .try_request(method, params)
+            .unwrap_or_else(|error| panic!("{method} failed: {error}"));
+        // Completions are a list, or an object that says there are more.
+        if result.get("isIncomplete").is_some() {
+            return result["items"].take();
+        }
+        result
     }
 
     /// The result, or the error the server gave instead.
