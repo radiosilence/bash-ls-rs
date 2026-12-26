@@ -4,8 +4,9 @@
 use lsp_types::{Position, Url};
 use tree_sitter::{Node, Point};
 
+use crate::checks;
 use crate::document::Document;
-use crate::functions::{self, Functions};
+use crate::functions;
 use crate::syntax;
 use crate::tasks;
 use crate::workspace::{self, Workspace};
@@ -24,6 +25,15 @@ pub fn of(workspace: &Workspace, uri: &Url, position: Position) -> Option<Vec<St
     let word = workspace::word_at(document, point)?;
     if let Some(choices) = tasks::choices(document, &word) {
         return Some(choices);
+    }
+    if !checks::is_settled(workspace, uri)
+        || workspace
+            .related(uri)
+            .iter()
+            .filter_map(|uri| workspace.document(uri))
+            .any(|document| sets_by_name(document, &word))
+    {
+        return None;
     }
     let mut values = Vec::new();
     for used in workspace.references(uri, position) {
@@ -54,6 +64,45 @@ pub fn of(workspace: &Workspace, uri: &Url, position: Position) -> Option<Vec<St
         }
     }
     (1..=MOST).contains(&distinct.len()).then_some(distinct)
+}
+
+/// Whether a command that takes the names of variables is given this one, so sets it unseen.
+fn sets_by_name(document: &Document, name: &str) -> bool {
+    let has_name = |text: &str| {
+        text.split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .any(|word| word == name)
+    };
+    let mut sets = false;
+    syntax::walk(document.root(), |node, _| {
+        sets |= match node.kind() {
+            "command" => functions::command_name(node).is_some_and(|called| {
+                let source = document.source(node);
+                match document.source(called) {
+                    "getopts" | "let" | "read" | "mapfile" | "readarray" | "wait" | "select" => {
+                        has_name(source)
+                    }
+                    "printf" => source.contains("-v") && has_name(source),
+                    _ => false,
+                }
+            }),
+            // `declare -n other=name`, or `declare "name=$value"`.
+            "declaration_command" => syntax::named_children(node).into_iter().any(|part| {
+                let source = document.source(part);
+                match part.kind() {
+                    "variable_assignment" | "variable_name" => false,
+                    "word" => {
+                        source.starts_with('-')
+                            && source.contains('n')
+                            && has_name(document.source(node))
+                    }
+                    _ => has_name(source) || source.contains('$'),
+                }
+            }),
+            _ => false,
+        };
+        !sets
+    });
+    sets
 }
 
 enum Write<'t> {
@@ -139,7 +188,10 @@ fn argument(
     if shifts || number == 0 {
         return None;
     }
-    let mut values = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    if checks::definitions(workspace, uri).get(document.source(name)) != Some(&1) {
+        return None;
+    }
     for called in workspace.references(uri, document.position(name.start_position())) {
         let document = workspace.document(&called.uri)?;
         let node = document.node_at(document.point(called.range.start))?;
@@ -148,8 +200,6 @@ fn argument(
         }
         let command = syntax::ancestor(node, &["command"])
             .filter(|command| functions::command_name(*command) == Some(node))?;
-        let functions = Functions::of(workspace, &called.uri);
-        functions.only(document.source(node))?;
         let arguments = functions::arguments(command);
         let before = arguments.get(..number)?;
         if before
@@ -159,9 +209,14 @@ fn argument(
             return None;
         }
         let argument = *before.last()?;
-        values.push(
-            syntax::literal(argument, document.text()).filter(|_| is_plain(argument, document))?,
-        );
+        let value =
+            syntax::literal(argument, document.text()).filter(|_| is_plain(argument, document))?;
+        if !values.contains(&value) {
+            values.push(value);
+        }
+        if values.len() > MOST {
+            return None;
+        }
     }
     (!values.is_empty()).then_some(values)
 }

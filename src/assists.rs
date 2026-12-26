@@ -885,10 +885,10 @@ fn rewrites(
                 found.extend(split_declaration(workspace, uri, document, node));
             }
             "if_statement" => found.extend(invert(workspace, uri, document, node)),
-            "command_substitution" | "pipeline" => {
+            "command_substitution" => {
                 let functions = functions::Functions::of(workspace, uri);
                 if let Some((title, edit)) = fewer_processes(document, node, is_bash)
-                    && !["cat", "seq", "basename", "sort", "uniq"]
+                    && !["cat", "seq", "basename"]
                         .iter()
                         .any(|name| functions.has(name))
                 {
@@ -1056,34 +1056,6 @@ fn fewer_processes(
         is_whole.then(|| (name.to_owned(), arguments.iter().map(said).collect()))
     };
     let parts = syntax::named_children(node);
-    if node.kind() == "pipeline" {
-        let [.., sort, uniq] = parts[..] else {
-            return None;
-        };
-        let (sort_name, files) = called(sort)?;
-        // With a key, `-u` compares that alone.
-        let is_simple = files
-            .iter()
-            .all(|file| !file.contains(['-', '$', '*', '?', '[', '{']));
-        let between = document
-            .text()
-            .get(sort.end_byte()..uniq.start_byte())?
-            .trim();
-        if (sort_name.as_str(), called(uniq)?) != ("sort", ("uniq".into(), Vec::new()))
-            || !is_simple
-            || between != "|"
-            || reads_pipe(document)
-        {
-            return None;
-        }
-        let name = functions::command_name(sort)?;
-        let files = document.text().get(name.end_byte()..sort.end_byte())?;
-        let span = Span {
-            start: name.end_position(),
-            end: uniq.end_position(),
-        };
-        return Some(("Use `sort -u`", (span, format!(" -u{files}"))));
-    }
     let [command] = parts[..] else {
         return None;
     };
@@ -1092,8 +1064,13 @@ fn fewer_processes(
     match (name.as_str(), &arguments[..]) {
         ("cat", [file])
             if is_bash
-                && !file.starts_with('-')
-                && (file.starts_with('"') || !file.contains(['$', '*', '?', '[', '{', '`'])) =>
+                && match functions::arguments(command)[0] {
+                    word if word.kind() == "string" => !functions::is_many(word, document),
+                    word if word.kind() == "word" => {
+                        !file.starts_with('-') && !file.contains(['*', '?', '[', '{', '~'])
+                    }
+                    word => word.kind() == "raw_string",
+                } =>
         {
             Some(("Read with `$(<…)`", (Span::of(node), format!("$(<{file})"))))
         }
@@ -1121,11 +1098,6 @@ fn fewer_processes(
         }
         _ => None,
     }
-}
-
-/// Whether a script looks at the status of each part of a pipeline.
-fn reads_pipe(document: &Document) -> bool {
-    document.text().contains("PIPESTATUS")
 }
 
 fn invert(workspace: &Workspace, uri: &Url, document: &Document, node: Node) -> Option<Assist> {

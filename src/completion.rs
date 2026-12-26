@@ -193,18 +193,33 @@ fn compared(
         .line(point.row)
         .and_then(|line| line.get(start.column..point.column))
         .unwrap_or_default();
+    let is_quoted = document
+        .line(point.row)
+        .and_then(|line| line.get(..start.column))
+        .is_some_and(|line| line.ends_with(['"', '\'']));
     let range = Range::new(document.position(start), position);
     values::of(workspace, uri, variable)
         .into_iter()
         .flatten()
         .filter(|value| !value.is_empty() && value.starts_with(typed))
-        .map(|value| CompletionItem {
-            sort_text: Some(format!("!{value}")),
-            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
-                range,
-                value.clone(),
-            ))),
-            ..item(&value, CompletionItemKind::ENUM_MEMBER, Source::Symbol)
+        .filter_map(|value| {
+            let is_word = |character: char| {
+                character.is_ascii_alphanumeric() || "_-./:@%+,".contains(character)
+            };
+            let text = if value.chars().all(is_word) {
+                value.clone()
+            } else if value.contains(['"', '\'', '$', '`', '\\', '\n']) {
+                return None;
+            } else if is_quoted {
+                value.clone()
+            } else {
+                format!("\"{value}\"")
+            };
+            Some(CompletionItem {
+                sort_text: Some(format!("!{value}")),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(range, text))),
+                ..item(&value, CompletionItemKind::ENUM_MEMBER, Source::Symbol)
+            })
         })
         .collect()
 }
@@ -263,7 +278,9 @@ fn unsourced(
         return Vec::new();
     }
     let mut found = Vec::new();
-    for (library, symbol) in checks::libraries(workspace, uri, |name| name.starts_with(word)) {
+    for (library, symbol) in
+        checks::libraries(workspace, uri, is_bash, |name| name.starts_with(word))
+    {
         if let Some((span, line)) = checks::source_line(document, uri, library, is_bash, point) {
             found.push(CompletionItem {
                 detail: Some(format!("source {}", relative(uri, library))),

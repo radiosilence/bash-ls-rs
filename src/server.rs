@@ -449,6 +449,7 @@ impl Server {
                     linter.cancel(&uri);
                 }
                 self.workspace.close(&uri);
+                self.recheck(Some(&uri));
                 self.publish(uri, Vec::new(), None);
             }
             "workspace/didChangeWatchedFiles" => {
@@ -529,13 +530,13 @@ impl Server {
         self.recheck(Some(&uri));
     }
 
-    /// Reports again on the other open scripts that see `changed`, or on every one, without
+    /// Reports again on the other open scripts that run with `changed`, or on every one, without
     /// linting them again.
     fn recheck(&mut self, changed: Option<&Url>) {
         let affected: Vec<Url> = (self.findings.keys())
             .filter(|uri| {
                 changed.is_none_or(|changed| {
-                    *uri != changed && self.workspace.visible_from(uri).contains(changed)
+                    *uri != changed && self.workspace.related(uri).contains(changed)
                 })
             })
             .cloned()

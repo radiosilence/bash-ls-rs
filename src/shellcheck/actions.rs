@@ -153,8 +153,17 @@ fn removal(document: &Document, position: Position) -> Option<(String, TextEdit)
     let alone = is_blank(document.line(start.row)?.get(..start.column))
         && is_blank(document.line(end.row)?.get(end.column..));
     // An empty body would be a mistake, so one that holds nothing else keeps it.
-    let siblings = function.parent()?.named_child_count();
-    if !alone || end.row == document.end().row || siblings < 2 {
+    let parent = function.parent()?;
+    let others = parent
+        .named_children(&mut parent.walk())
+        .filter(|child| *child != function && child.kind() != "comment")
+        .count();
+    let stays_whole = match parent.kind() {
+        "program" => true,
+        "compound_statement" => others > 0,
+        _ => false,
+    };
+    if !alone || end.row == document.end().row || !stays_whole {
         return None;
     }
     let first = (0..start.row)

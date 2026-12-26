@@ -94,6 +94,13 @@ fn a_call_with_too_few_or_too_many_arguments_is_reported() {
         ),
         ("greet a b", None),
         ("greet a b >/dev/null", None),
+        // The grammar puts what follows a redirect in the redirect.
+        ("greet >&2 a b", None),
+        ("greet a <<EOF b\nEOF", None),
+        // Any of these may define it again.
+        ("eval \"$x\"\ngreet", None),
+        ("source \"$x\"\ngreet", None),
+        ("if x; then greet() { :; }; fi\ngreet", None),
         (
             "greet a b c",
             Some("extra-argument: `greet` takes 2 arguments, and ignores this."),
@@ -124,6 +131,12 @@ fn a_function_that_asks_about_its_arguments_can_go_without() {
         "local a=$1 b=$2; eval \"$a\"; echo \"$b\"",
         "local a=$1; shift; echo \"$a\" \"$@\"",
         "echo \"$1\" \"$2\"",
+        "local a=$1 b=$2; ls ${b} \"$a\"",
+        "local a=$1 b=$2; $b ls \"$a\"",
+        "local a=$1 b=$2; for x in $b; do ls \"$a\"; done",
+        "local a=$1 b=$2; case $a in one) ls ;; *) rm \"$b\" ;; esac",
+        "local a=$1 b=$2; ls \"$a\" || return; rm \"$b\"",
+        "local a=$1 b=$2; ls \"$a\" && rm \"$b\"",
         "local a=$1 b=$2; ls $b \"$a\"",
     ] {
         let script = format!("#!/bin/bash\nf() {{ {body}; }}\nf one\n");
@@ -159,6 +172,8 @@ fn a_misspelt_command_is_reported_with_what_was_meant() {
         "source \"$x\"\nanounce",
         "# shellcheck source=/dev/null\nsource /etc/x\nanounce",
         "alias anounce=announce\nanounce",
+        "export PATH=\"$PWD/bin:$PATH\"\nanounce",
+        "gprintf x",
         "\"$x\"",
     ] {
         let text = format!("#!/bin/bash\nannounce() {{ echo hi; }}\n{quiet}\n");
@@ -240,13 +255,20 @@ fn a_change_to_a_library_is_seen_where_it_is_used() {
     assert_eq!(project.findings("a.sh"), [Value::Null; 0]);
     let library = project.uri("log.sh");
     project.client.open(&library, LIBRARY);
-    let text = LIBRARY.replace("what=$1\n", "what=$1 where=$2\n");
+    let text = LIBRARY
+        .replace("what=$1\n", "what=$1 where=$2\n")
+        .replace("\"$what\"", "\"$what$where\"");
     project.client.change(&library, json!([{ "text": text }]));
     let uri = project.uri("a.sh");
     let told = std::iter::repeat_with(|| project.client.diagnostics(&uri, 1))
         .find(|findings| !findings.is_empty())
         .unwrap();
     assert_eq!(told[0]["message"], "`announce` also takes `where`.");
+
+    // Closed without saving, it is as it was.
+    let document = json!({ "textDocument": { "uri": library } });
+    project.client.notify("textDocument/didClose", document);
+    while !project.client.diagnostics(&uri, 1).is_empty() {}
 }
 
 #[test]
@@ -376,7 +398,6 @@ fn a_program_is_not_started_where_the_shell_will_do() {
             "Use a range",
             "for i in {1..3}; do :; done",
         ),
-        ("ls | sort | uniq", "Use `sort -u`", "ls | sort -u"),
         ("x=$(cat -n a)", "", ""),
         ("x=$(cat a b)", "", ""),
         ("x=$(cat a <b)", "", ""),
@@ -384,8 +405,10 @@ fn a_program_is_not_started_where_the_shell_will_do() {
         ("cat() { :; }; x=$(cat a)", "", ""),
         ("for i in $(seq 3 1); do :; done", "", ""),
         ("for i in $(seq \"$n\"); do :; done", "", ""),
-        ("ls | sort -k2 | uniq", "", ""),
-        ("ls | sort | uniq -c", "", ""),
+        // `sort -u` drops lines that only sort alike.
+        ("ls | sort | uniq", "", ""),
+        ("x=$(cat \"$d\"/*.conf)", "", ""),
+        ("x=$(cat \"$@\")", "", ""),
     ] {
         let text = format!("{shell}{from}\n");
         let mut project = Project::new(&[("a.sh", &text)]);
@@ -411,4 +434,66 @@ fn a_program_is_not_started_where_the_shell_will_do() {
             format!("{shell}{to}\n")
         );
     }
+}
+
+#[test]
+fn what_sets_a_variable_unseen_leaves_its_values_unsaid() {
+    for sets in [
+        "while getopts ab mode; do :; done",
+        "printf -v mode %s hi",
+        "let mode=2",
+        "declare \"mode=$x\"",
+        "declare -n other=mode",
+        "eval \"$x\"",
+        ". \"$x\"",
+    ] {
+        let text = format!("#!/bin/bash\nmode=fast\n{sets}\necho \"$mode\"\n");
+        let mut project = Project::new(&[("a.sh", &text)]);
+        let params = json!({
+            "textDocument": { "uri": project.uri("a.sh") },
+            "position": position(&text, text.rfind("mode").unwrap() + 1),
+        });
+        let answer = project.client.request("textDocument/hover", params);
+        assert!(!answer.to_string().contains("Set to"), "{sets}: {answer}");
+    }
+}
+
+#[test]
+fn a_value_that_is_not_one_word_is_quoted() {
+    let text = "#!/bin/bash\ns='in progress'\ncase \"$s\" in\n  \nesac\n";
+    let mut project = Project::new(&[("a.sh", text)]);
+    let params = json!({
+        "textDocument": { "uri": project.uri("a.sh") },
+        "position": position(text, text.find("  \nesac").unwrap() + 2),
+    });
+    let items = project.client.request("textDocument/completion", params);
+    assert_eq!(items[0]["textEdit"]["newText"], "\"in progress\"");
+}
+
+#[test]
+fn what_goes_above_a_command_goes_below_what_shellcheck_is_told() {
+    let text = "#!/bin/bash\n# shellcheck disable=SC2086\nannounce hello\npublish\n";
+    let mut project = Project::new(&[
+        ("a.sh", text),
+        ("log.sh", LIBRARY),
+        ("other.bash", "#!/bin/bash\npublish() { [[ $1 ]]; }\n"),
+    ]);
+    project.findings("a.sh");
+    let at = position(text, text.find("announce").unwrap() + 2);
+    let finding = json!({ "range": { "start": at, "end": at } });
+    let sourced = project.fixed("a.sh", text, &finding, "Source log.sh");
+    assert!(
+        sourced.starts_with("#!/bin/bash\n# shellcheck disable=SC2086\n\nsource "),
+        "{sourced}"
+    );
+
+    // sh cannot run what is written for bash.
+    let text = text.replace("/bash", "/sh");
+    let uri = project.uri("a.sh");
+    project.client.change(&uri, json!([{ "text": text }]));
+    let at = position(&text, text.find("publish").unwrap() + 2);
+    let finding = json!({ "range": { "start": at, "end": at } });
+    let fixes = project.fixes("a.sh", &finding);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0]["title"], "Create function `publish`");
 }

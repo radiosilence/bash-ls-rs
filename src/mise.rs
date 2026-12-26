@@ -12,7 +12,7 @@ use crate::syntax;
 use crate::tasks::{self, FOLDERS};
 
 /// The files mise reads in a project, and in each folder above it.
-const CONFIGS: [&str; 8] = [
+const CONFIGS: [&str; 11] = [
     "mise.toml",
     ".mise.toml",
     "mise.local.toml",
@@ -21,6 +21,9 @@ const CONFIGS: [&str; 8] = [
     ".mise/config.toml",
     ".config/mise.toml",
     ".config/mise/config.toml",
+    "mise/config.local.toml",
+    ".mise/config.local.toml",
+    ".config/mise/config.local.toml",
 ];
 
 /// The flags of `mise run` that take no value.
@@ -103,13 +106,7 @@ impl Tasks {
             tasks.read_folder(&global.join("tasks"), &global.join("tasks"));
             tasks.read_config(&global.join("config.toml"));
             tasks.read_config(&global.join("config.local.toml"));
-            let more = std::fs::read_dir(global.join("conf.d"));
-            for config in more.into_iter().flatten().flatten() {
-                let path = config.path();
-                if path.extension().is_some_and(|ending| ending == "toml") {
-                    tasks.read_config(&path);
-                }
-            }
+            tasks.read_more(&global.join("conf.d"));
         }
         tasks
     }
@@ -118,9 +115,39 @@ impl Tasks {
         for config in CONFIGS {
             self.read_config(&folder.join(config));
         }
+        // Which environment's settings count is not known here.
+        for (within, begins) in [
+            ("", "mise."),
+            ("", ".mise."),
+            ("mise", "config."),
+            (".mise", "config."),
+            (".config", "mise."),
+            (".config/mise", "config."),
+        ] {
+            let entries = std::fs::read_dir(folder.join(within));
+            for entry in entries.into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let is_read = CONFIGS
+                    .iter()
+                    .any(|config| Path::new(within).join(&name) == Path::new(config));
+                if name.starts_with(begins) && name.ends_with(".toml") && !is_read {
+                    self.complete = false;
+                }
+            }
+        }
+        self.read_more(&folder.join(".config/mise/conf.d"));
         for tasks in FOLDERS {
             let tasks = folder.join(tasks);
             self.read_folder(&tasks, &tasks);
+        }
+    }
+
+    fn read_more(&mut self, folder: &Path) {
+        for config in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = config.path();
+            if path.extension().is_some_and(|ending| ending == "toml") {
+                self.read_config(&path);
+            }
         }
     }
 

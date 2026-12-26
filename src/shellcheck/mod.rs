@@ -51,7 +51,7 @@ struct Job {
     cancelled: Receiver<()>,
 }
 
-/// A finished run. A run that was replaced, or failed, reports nothing.
+/// A finished run. One that failed has no findings, and one that was replaced is not reported.
 pub struct Linted {
     pub uri: Url,
     pub version: i32,
@@ -81,7 +81,8 @@ impl Linter {
                         Ok(Some(linted)) => report(linted),
                         Ok(None) => {}
                         Err(error) => {
-                            tracing::error!("ShellCheck failed on {}: {error:#}", job.uri)
+                            tracing::error!("ShellCheck failed on {}: {error:#}", job.uri);
+                            report(job.nothing());
                         }
                     }
                 }
@@ -127,13 +128,17 @@ impl Linter {
 }
 
 impl Job {
-    fn run(&self) -> Result<Option<Linted>> {
-        let nothing = Linted {
+    fn nothing(&self) -> Linted {
+        Linted {
             uri: self.uri.clone(),
             version: self.version,
             settings: self.settings.clone(),
             findings: Vec::new(),
-        };
+        }
+    }
+
+    fn run(&self) -> Result<Option<Linted>> {
+        let nothing = self.nothing();
         if self.cancelled.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected) {
             return Ok(None);
         }

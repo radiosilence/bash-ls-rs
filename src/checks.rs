@@ -15,6 +15,7 @@ use crate::declarations::{self, Kind, Symbol};
 use crate::document::{Document, Span};
 use crate::functions::{self, Function, Functions};
 use crate::mise::{self, Tasks};
+use crate::shebang;
 use crate::shellcheck::{self, Reported};
 use crate::syntax;
 use crate::words::{self, Programs};
@@ -57,8 +58,11 @@ pub fn find(
     let calls = calls(document);
     let functions = Functions::of(workspace, uri);
     let aliases = aliases(workspace, uri);
-    let mut problems = arguments(&functions, &aliases, uri, document, &calls);
-    if searched {
+    let mut problems = Vec::new();
+    if searched && is_settled(workspace, uri) {
+        problems.extend(arguments(
+            workspace, &functions, &aliases, uri, document, &calls,
+        ));
         problems.extend(unknown(
             workspace, programs, &functions, &aliases, uri, script, &calls, is_bash,
         ));
@@ -215,12 +219,14 @@ struct Arity {
 }
 
 fn arguments(
+    workspace: &Workspace,
     functions: &Functions,
     aliases: &HashSet<String>,
     uri: &Url,
     document: &Document,
     calls: &[(Node, Node)],
 ) -> Vec<Problem> {
+    let defined = definitions(workspace, uri);
     let mut known: HashMap<&str, Option<(Function, Arity)>> = HashMap::new();
     let mut problems = Vec::new();
     for &(command, name) in calls {
@@ -228,8 +234,8 @@ fn arguments(
         let found = known.entry(called).or_insert_with(|| {
             let function = functions
                 .only(called)
-                .filter(|_| !aliases.contains(called))?;
-            Some((function, arity(&function)?))
+                .filter(|_| !aliases.contains(called) && defined.get(called) == Some(&1))?;
+            Some((function, arity(&function, &defined)?))
         });
         let Some((function, arity)) = found else {
             continue;
@@ -310,8 +316,23 @@ fn listed(items: &[String]) -> String {
     }
 }
 
+/// How many times each function is written in the scripts that can run with this one.
+pub fn definitions(workspace: &Workspace, uri: &Url) -> HashMap<String, usize> {
+    let mut found = HashMap::new();
+    for document in workspace
+        .related(uri)
+        .iter()
+        .filter_map(|uri| workspace.document(uri))
+    {
+        for name in functions_in(document) {
+            *found.entry(name).or_default() += 1;
+        }
+    }
+    found
+}
+
 /// None if the function may look at its arguments in a way that says nothing about how many it wants.
-fn arity(function: &Function) -> Option<Arity> {
+fn arity(function: &Function, defined: &HashMap<String, usize>) -> Option<Arity> {
     let document = function.document;
     let body = function.node.child_by_field_name("body")?;
     let text = document.source(body);
@@ -325,6 +346,10 @@ fn arity(function: &Function) -> Option<Arity> {
     let mut shifts = false;
     // What is asked about before it is used may well be empty.
     let mut questioned: HashSet<&str> = HashSet::new();
+    // What some command is always given, or that has to be there.
+    let mut used: HashSet<&str> = HashSet::new();
+    // Where the function can first end early.
+    let mut leaves = usize::MAX;
     syntax::walk(body, |node, _| {
         match node.kind() {
             "command" => match functions::command_name(node).map(|name| document.source(name)) {
@@ -334,18 +359,19 @@ fn arity(function: &Function) -> Option<Arity> {
                     is_known &= functions::arguments(node).is_empty();
                 }
                 Some("test" | "[") => questioned.extend(variables(node, document)),
+                Some("return" | "exit" | "exec") => leaves = leaves.min(node.start_byte()),
+                // It may well do without what it is passed.
+                Some(name) if defined.contains_key(name) => {}
+                Some(_) if leaves == usize::MAX && always_runs(node, body) => {
+                    let quoted = functions::arguments(node)
+                        .into_iter()
+                        .filter(|argument| argument.kind() == "string");
+                    used.extend(quoted.flat_map(|argument| plain_variables(argument, document)));
+                }
                 _ => {}
             },
             "test_command" | "c_style_for_statement" | "compound_statement"
                 if document.source(node).starts_with(['[', '(']) =>
-            {
-                questioned.extend(variables(node, document));
-            }
-            // Left out of a command altogether when it is empty.
-            "simple_expansion"
-                if node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "command") =>
             {
                 questioned.extend(variables(node, document));
             }
@@ -363,6 +389,11 @@ fn arity(function: &Function) -> Option<Arity> {
                         .is_some_and(|operator| operator != "}" && !operator.starts_with(":?"))
                 {
                     questioned.insert(document.source(name));
+                }
+                if let Some(name) = name
+                    && operator.is_some_and(|operator| operator.starts_with(":?"))
+                {
+                    used.insert(document.source(name));
                 }
             }
             _ => {}
@@ -382,7 +413,10 @@ fn arity(function: &Function) -> Option<Arity> {
         .iter()
         .zip(1..)
         .filter(|(parameter, number)| {
+            let is_used = used.contains(parameter.name.as_str())
+                || used.contains(number.to_string().as_str());
             parameter.is_named()
+                && is_used
                 && !parameter.optional
                 && !parameter.rest
                 && !any_number
@@ -396,6 +430,36 @@ fn arity(function: &Function) -> Option<Arity> {
         needed,
         most: (!takes_rest).then(|| parameters.len().max(highest(text))),
     })
+}
+
+/// Whether a command runs whenever the function that `body` is the body of does.
+fn always_runs(command: Node, body: Node) -> bool {
+    let mut at = command;
+    while let Some(parent) = at.parent() {
+        let runs = match parent.kind() {
+            "list" => parent.named_child(0) == Some(at),
+            "compound_statement" | "redirected_statement" | "pipeline" => true,
+            _ => false,
+        };
+        if at == body {
+            return true;
+        }
+        if !runs {
+            return false;
+        }
+        at = parent;
+    }
+    false
+}
+
+/// The variables a quoted string holds outside of any command in it.
+fn plain_variables<'d>(string: Node, document: &'d Document) -> Vec<&'d str> {
+    syntax::named_children(string)
+        .into_iter()
+        .filter(|part| syntax::is_expansion(*part))
+        .filter_map(syntax::first_variable)
+        .map(|name| document.source(name))
+        .collect()
 }
 
 /// The highest `$1` or `${1` that `text` has, wherever it is.
@@ -427,6 +491,33 @@ fn variables<'d>(node: Node, document: &'d Document) -> Vec<&'d str> {
 
 /// How many arguments a command gives, unless that is only known as it runs.
 fn count(command: Node, document: &Document) -> Option<usize> {
+    // The grammar takes the arguments that follow a redirect for more of the redirect.
+    let holds_arguments = |redirect: &Node| match redirect.kind() {
+        "file_redirect" => {
+            let mut cursor = redirect.walk();
+            redirect
+                .children_by_field_name("destination", &mut cursor)
+                .count()
+                > 1
+        }
+        "heredoc_redirect" => syntax::named_children(*redirect).iter().any(|part| {
+            !matches!(
+                part.kind(),
+                "heredoc_start" | "heredoc_body" | "heredoc_end"
+            )
+        }),
+        _ => false,
+    };
+    let redirected = command
+        .parent()
+        .filter(|parent| parent.kind() == "redirected_statement");
+    let around = redirected.into_iter().flat_map(syntax::named_children);
+    if around
+        .chain(syntax::named_children(command))
+        .any(|child| holds_arguments(&child))
+    {
+        return None;
+    }
     let arguments = functions::arguments(command);
     arguments
         .iter()
@@ -487,6 +578,15 @@ fn aliases(workspace: &Workspace, uri: &Url) -> HashSet<String> {
     found
 }
 
+/// Whether what a script and those it runs with define is all there to be read.
+pub fn is_settled(workspace: &Workspace, uri: &Url) -> bool {
+    workspace.related(uri).iter().all(|uri| {
+        workspace
+            .get(uri)
+            .is_some_and(|script| is_plain(script, &calls(&script.document)))
+    })
+}
+
 /// Whether what a script can call is all in the scripts that are known.
 fn is_plain(script: &Script, calls: &[(Node, Node)]) -> bool {
     let document = &script.document;
@@ -501,6 +601,7 @@ fn is_plain(script: &Script, calls: &[(Node, Node)]) -> bool {
     }
     // One whose directive says to ignore it is not among the sources.
     !builds_names
+        && !document.text().contains("unset -f")
         && sourcing == script.sources.len()
         && script.sources.iter().all(|source| source.target.is_ok())
 }
@@ -556,18 +657,16 @@ fn unknown(
     if candidates.is_empty() {
         return Vec::new();
     }
-    if !is_plain(script, calls) {
-        return Vec::new();
-    }
     let mut defined: BTreeSet<String> = functions.names().map(str::to_owned).collect();
-    for other in workspace.related(uri).iter().filter(|other| *other != uri) {
-        let Some(other) = workspace.get(other) else {
+    for other in workspace.related(uri) {
+        let Some(other) = workspace.document(&other) else {
             return Vec::new();
         };
-        if !is_plain(other, &self::calls(&other.document)) {
+        // It can run what is not on the `PATH` here.
+        if other.text().contains("PATH=") {
             return Vec::new();
         }
-        defined.extend(functions_in(&other.document));
+        defined.extend(functions_in(other));
     }
     let asked = asked_about(document, calls);
     // A script can be run together with others by one that builds their paths.
@@ -585,7 +684,9 @@ fn unknown(
             continue;
         }
         let meant = meant.entry(called).or_insert_with(|| {
-            closest(called, defined.iter().map(String::as_str).chain(MISSPELT))
+            // `gprintf` is a program, so a builtin has to begin alike.
+            let builtins = MISSPELT.into_iter().filter(|name| name[..1] == called[..1]);
+            closest(called, defined.iter().map(String::as_str).chain(builtins))
                 .filter(|_| !is_elsewhere(called))
         });
         let Some(meant) = *meant else {
@@ -620,6 +721,7 @@ fn is_ordinary(name: &str) -> bool {
 pub fn libraries<'w>(
     workspace: &'w Workspace,
     uri: &Url,
+    is_bash: bool,
     wanted: impl Fn(&str) -> bool,
 ) -> Vec<(&'w Url, &'w Symbol)> {
     if !uri.to_file_path().is_ok_and(|path| path.is_file()) {
@@ -640,11 +742,20 @@ pub fn libraries<'w>(
                 .get_or_insert_with(|| workspace.related(uri))
                 .contains(other)
             && is_library(&script.document)
+            && suits(other, &script.document, is_bash)
         {
             found.extend(symbols.map(|symbol| (other, symbol)));
         }
     }
     found
+}
+
+/// Whether bash, or else sh, can source a script, going by the shell the script names.
+fn suits(uri: &Url, document: &Document, is_bash: bool) -> bool {
+    let shell = shebang::shell(uri, document.text());
+    !shell.stated
+        || matches!(shell.name.as_str(), "sh" | "dash" | "ash" | "busybox")
+        || is_bash && shell.name == "bash"
 }
 
 fn is_library(document: &Document) -> bool {
@@ -811,7 +922,8 @@ pub fn source_line(
             if ends {
                 Some(row)
             } else {
-                document.line(0)?.starts_with("#!").then_some(0)
+                let header = document.line(0)?.starts_with("#!").then_some(0);
+                last_directive(document, 0..row + 1).or(header)
             }
         })?;
     let is_spaced = document
@@ -819,6 +931,18 @@ pub fn source_line(
         .is_none_or(|line| line.trim().is_empty());
     let after = if is_spaced { "" } else { "\n" };
     Some((end_of(document, row), format!("\n\n{line}{after}")))
+}
+
+/// The last row of `rows` that tells ShellCheck something. Above the first command that goes for the
+/// whole script, unless something is put above it.
+fn last_directive(document: &Document, rows: std::ops::Range<usize>) -> Option<usize> {
+    rows.rev().find(|row| {
+        document.line(*row).is_some_and(|line| {
+            line.trim_start()
+                .strip_prefix('#')
+                .is_some_and(|line| line.trim_start().starts_with("shellcheck "))
+        })
+    })
 }
 
 fn end_of(document: &Document, row: usize) -> Span {
@@ -860,7 +984,7 @@ pub fn suggestions(
     if is_taken || !is_ordinary(called) {
         return Vec::new();
     }
-    let holders = libraries(workspace, uri, |name| name == called).into_iter();
+    let holders = libraries(workspace, uri, is_bash, |name| name == called).into_iter();
     let mut fixes: Vec<(String, Edits)> = holders
         .filter_map(|(holder, _)| {
             let edit = source_line(document, uri, holder, is_bash, command.start_position())?;
@@ -905,7 +1029,14 @@ fn definition(
             })
         })
         .last()
-        .unwrap_or(row);
+        .map_or(row, |first| {
+            let is_header = first == 0
+                || document
+                    .line(first - 1)
+                    .is_some_and(|line| line.starts_with("#!"));
+            let directive = last_directive(document, first..row).filter(|_| is_header);
+            directive.map_or(first, |row| row + 1)
+        });
     let step = if document.text().contains("\n\t") {
         "\t"
     } else {
