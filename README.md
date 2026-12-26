@@ -2,16 +2,30 @@
 
 A language server for bash: completion, hover, navigation, renaming, [ShellCheck](https://www.shellcheck.net) diagnostics and fixes, and formatting with [shfmt](https://github.com/mvdan/sh). It is a port of [bash-language-server](https://github.com/bash-lsp/bash-language-server) to Rust, takes the same settings, and does more with what it knows about a script.
 
-## Why
+## Why use it
 
-bash-language-server waits half a second after each edit before it runs ShellCheck, and needs Node. This one starts ShellCheck at once, stops the run that an edit has made out of date, and is one binary.
+ShellCheck reads one script and knows bash very well. This server also knows your project: which functions there are, what they take, which script has them, and what mise can run. It uses that as you type:
 
-| From an edit to its warnings | bash-language-server | bash-ls-rs | ShellCheck alone |
-| --- | --- | --- | --- |
-| 8 lines | 526 ms | 24 ms | 23 ms |
-| 276 lines | 655 ms | 129 ms | 117 ms |
+```bash
+announce() {
+  local what=${1:?} where=${2:?}
+  echo "$what, $where"
+}
 
-Medians on an M1 Pro.
+announce hello            # `announce` fails without `where`.
+announce hello world now  # `announce` takes 2 arguments, and ignores this.
+anounce hello world       # Nothing here is called `anounce`. Did you mean `announce`?
+```
+
+- **You see what a function takes.** The calls above are shown as `announce what: hello where: world`, though bash has no named parameters.
+- **You can call what you have not sourced.** Choose a function from another script and the `source` line is added.
+- **You can change a script without breaking it.** Rename a function in every script that calls it, extract one from a few lines, or move a file and have what sources it follow.
+- **Warnings keep up with you.** ShellCheck starts at once rather than after half a second, so the first findings in a short script take 38 ms instead of 543.
+- **It is one small binary.** There is no Node to install. It starts in 4 ms and takes 12 MB of memory, against 176 ms and 230 MB.
+
+It would rather say nothing than be wrong: where `eval`, or a `source` it cannot follow, could make a call right after all, it does not report it.
+
+If you use bash-language-server, your settings work as they are. [Speed](#speed) and [Capabilities](#capabilities) compare the two in full.
 
 ## What it does
 
@@ -24,7 +38,7 @@ Everything bash-language-server does, and:
 - **Every fix at once.** The action `source.fixAll` applies all of ShellCheck's own fixes, which an editor can do as it saves. A function ShellCheck finds unused is faded and can be removed.
 - **References to the thing, not its name.** A `local x` and a global `x` are two variables, in references and highlights as in renaming. Uses above a global's declaration count, since a function can run after it.
 - **Call hierarchy**, across the scripts that source each other.
-- **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split `local x=$(…)`, replace backticks, `[` or `function f`, and start fewer programs: `$(<file)` for `$(cat file)`, `{1..9}` for `$(seq 9)`. Bash makes much depend on where a word is expanded, so each is offered only where the script is known to do the same after it. Splitting `local` is the exception: it is there to stop hiding a failure.
+- **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split `local x=$(…)`, replace backticks, `[` or `function f`, and start fewer programs: `$(<file)` for `$(cat file)`, `{1..9}` for `$(seq 9)`, `${0##*/}` for `$(basename "$0")`. Bash makes much depend on where a word is expanded, so each is offered only where the script is known to do the same after it. Splitting `local` is the exception: it is there to stop hiding a failure.
 - **Moving files.** Renaming a script or its folder changes the `source` lines and `# shellcheck source=` directives that find it, and the path in each opens the file. A path that starts with a variable is changed only where the variable is the script's own folder.
 - **Scripts with no ending.** Before they are opened it finds those whose `#!` line names a shell, such as mise's file tasks and git hooks, and what they source, whatever that is called. It looks in hidden folders known to hold scripts, among them `.mise/tasks`, `.githooks` and `.github`.
 - **mise tasks.** After `mise run`, task names and their flags are completed, hover and definition find the task, and a misspelt name is reported. The arguments a `#USAGE` line declares are variables: `$usage_version` is completed, its hover and definition are that line, and ShellCheck's warning that nothing assigns it is left out. A relative `source` is also looked for in the folder mise runs the task in.
