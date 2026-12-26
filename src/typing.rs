@@ -104,6 +104,17 @@ impl Frame {
         }
     }
 
+    /// Whether `((` at `at` would be arithmetic: as a command, or after `for`.
+    fn begins_arithmetic(&self, line: &str, at: usize) -> bool {
+        let word = self.word.map(|start| &line[start..at]);
+        let is_loop = |word: &str| word == "for" || word == "select";
+        match &self.words[..] {
+            [] => word.is_none_or(|word| LEADING.contains(&word) || is_loop(word)),
+            [only] => word.is_none() && is_loop(only),
+            _ => false,
+        }
+    }
+
     /// Begins another command.
     fn end_command(&mut self) {
         self.word = None;
@@ -152,7 +163,8 @@ pub fn at(document: &Document, point: Point) -> Option<Typing> {
         let mut from = first;
         for node in around {
             match node.kind() {
-                "heredoc_body" => {
+                // The last lines of a here-document are not in its body if they are blank.
+                kind if kind == "heredoc_body" || kind == "heredoc_end" && row > first => {
                     let begins = node.parent().map(syntax::children).unwrap_or_default();
                     let is_raw = (begins.iter())
                         .filter(|part| part.kind() == "heredoc_start")
@@ -335,7 +347,7 @@ fn read(line: &str, is_text: bool) -> Option<Typing> {
                 }
             },
             // `2>&1`, `&>file` and `>|file` end no command.
-            '|' if line[..at].ends_with('>') => {}
+            '|' if line[..at].ends_with('>') && !line[..at].ends_with("\\>") => {}
             '&' if rest.starts_with('>') || line[..at].ends_with('>') => {}
             ';' | '&' | '|' => {
                 frame.end_word(line, at);
@@ -348,10 +360,8 @@ fn read(line: &str, is_text: bool) -> Option<Typing> {
                 frames.push(Frame::new(Kind::Array, at + 1));
             }
             // `((` in a pattern only groups.
-            '(' if rest.starts_with('(')
-                && frame.word.is_none()
-                && (frame.words.is_empty() || frame.words == ["for"]) =>
-            {
+            '(' if rest.starts_with('(') && frame.begins_arithmetic(line, at) => {
+                frame.end_word(line, at);
                 characters.next();
                 frames.push(Frame::new(Kind::Arithmetic, at + 2));
             }
@@ -536,6 +546,9 @@ mod tests {
             "case $a in (b) ",
             "x=$(case $a in b) ",
             "time -p ",
+            "echo \\>| ",
+            "for((i=0;i<2;i++)); do ",
+            "if((a)); then ",
             "x=\"$(case $a in b) c;; esac)\"; ",
             "[[ $a =~ ^((a|b)c)$ ]] && ",
             "a <<< \"$(b)\"; ",
@@ -601,6 +614,10 @@ mod tests {
         }
         for line in [
             "((na",
+            "for((na",
+            "for ((na",
+            "if((a>na",
+            "while((na",
             "echo $((1 + na",
             "echo $(( (a + (b * c)) + na",
             "echo ${a[na",
@@ -645,6 +662,8 @@ mod tests {
             "cat <<E\n\n  a gi▮\nE\n",
             "f() {\n  cat <<E\n  a gi▮\nE\n}\n",
             "cat <<gi",
+            "cat <<E\na\n▮\nE\n",
+            "cat <<E\n  \n▮\n\nE\n",
             "cat <<'gi'",
             "cat <<-",
             "cat <<< gi",

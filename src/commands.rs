@@ -104,9 +104,7 @@ const RUNS: [(&str, usize, &[&str]); 13] = [
             "--delimiter",
             "--max-args",
             "--max-chars",
-            "--max-lines",
             "--max-procs",
-            "--replace",
         ],
     ),
 ];
@@ -207,7 +205,7 @@ impl Commands {
                 for (at, word) in rest.iter().enumerate() {
                     if std::mem::take(&mut has_value) {
                     } else if word.starts_with('-') {
-                        has_value = valued.contains(&&**word);
+                        has_value = takes_next(valued, word);
                     } else if before > 0 {
                         before -= 1;
                     } else {
@@ -377,20 +375,30 @@ fn flag<'c>(path: &[&'c Command], name: &str) -> Option<&'c Flag> {
     })
 }
 
-/// The last of options written as one, as in `-xf`, which is the one that can have a value.
+/// Of options written as one, as in `-xf`, the last, unless one before it has the rest as its value.
 fn bundled<'c>(path: &[&'c Command], word: &str) -> Option<&'c Flag> {
     let letters = word
         .strip_prefix('-')
         .filter(|rest| !rest.starts_with('-'))?;
-    let flags: Option<Vec<_>> = (letters.chars())
-        .map(|letter| flag(path, &format!("-{letter}")))
-        .collect();
-    let mut flags = flags?;
-    let last = flags.pop()?;
-    flags
-        .iter()
-        .all(|flag| flag.arguments.is_empty())
-        .then_some(last)
+    let mut letters = letters.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let known = flag(path, &format!("-{letter}"));
+        let is_last = letters.peek().is_none();
+        if is_last || known.is_some_and(|flag| !flag.arguments.is_empty()) {
+            return known.filter(|_| is_last);
+        }
+    }
+    None
+}
+
+/// Whether the word after `word` is the value of an option, where `valued` are those that have one.
+fn takes_next(valued: &[&str], word: &str) -> bool {
+    if valued.contains(&word) || word.starts_with("--") {
+        return valued.contains(&word);
+    }
+    let is_valued = |letter: char| valued.contains(&&*format!("-{letter}"));
+    word.find(is_valued)
+        .is_some_and(|at| word[at..].chars().nth(1).is_none())
 }
 
 #[cfg(test)]
@@ -467,6 +475,10 @@ mod tests {
             "find . -exec gi",
             "which gi",
             "xargs -d , gi",
+            "xargs -dn gi",
+            "xargs -0n 1 gi",
+            "xargs --replace gi",
+            "sudo -Eu root gi",
             "xargs -d, gi",
             "xargs --max-args 1 gi",
         ] {
