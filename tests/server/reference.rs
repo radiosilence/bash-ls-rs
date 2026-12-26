@@ -277,7 +277,10 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
     for place in places {
         let (theirs, ours) = (reference.get(place), answers.get(place));
         let (script, method, at) = place;
-        if theirs == ours || *method == "textDocument/completion" && is_part(ours, theirs) {
+        if theirs == ours
+            || *method == "textDocument/completion"
+                && is_meant(ours, theirs, inside_word(name, script, at).as_deref())
+        {
             continue;
         }
         if let Some(known) = DIFFERENCES.iter().find(|known| {
@@ -314,13 +317,42 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
 /// Whether the completions differ only as they are meant to. bash-language-server offers the same
 /// anywhere, and this server only what fits: no function after `$`, and no variable in a comment.
 /// Inside a word, it offers only that word, and this server all that begin as it does up to there.
-fn is_part(ours: Option<&&str>, theirs: Option<&&str>) -> bool {
-    let items = |answer: Option<&&str>| -> Vec<Value> {
-        answer.map_or(Vec::new(), |answer| serde_json::from_str(answer).unwrap())
+fn is_meant(ours: Option<&&str>, theirs: Option<&&str>, inside: Option<&str>) -> bool {
+    // Taken apart as text, as `without_places` leaves something that is not quite JSON.
+    let items = |answer: Option<&&str>| -> Vec<String> {
+        let items = answer.map_or("", |answer| answer.trim_matches(['[', ']', '"', '{', '}']));
+        let items = items.split("},{").filter(|item| !item.is_empty());
+        items.map(str::to_owned).collect()
     };
-    let (ours, theirs) = (items(ours), items(theirs));
-    let has_all = |all: &[Value], some: &[Value]| some.iter().all(|item| all.contains(item));
-    has_all(&theirs, &ours) || !theirs.is_empty() && has_all(&ours, &theirs)
+    let theirs = items(theirs);
+    items(ours).iter().all(|item| {
+        let label = item.split("\"label\":\"").nth(1).unwrap_or_default();
+        theirs.contains(item) || inside.is_some_and(|before| label.starts_with(before))
+    })
+}
+
+/// What is before the cursor of the word it is inside of.
+fn inside_word(name: &str, script: &str, at: &str) -> Option<String> {
+    let kind = if name == "scripts" {
+        "scripts"
+    } else {
+        "fixtures"
+    };
+    let text = std::fs::read_to_string(folder(kind).join(script)).unwrap();
+    let (line, character) = at.split_once(':')?;
+    let line: Vec<u16> = text
+        .lines()
+        .nth(line.parse().ok()?)?
+        .encode_utf16()
+        .collect();
+    let (before, after) = line.split_at_checked(character.parse().ok()?)?;
+    let (before, after) = (
+        String::from_utf16_lossy(before),
+        String::from_utf16_lossy(after),
+    );
+    let in_name = |character: char| character.is_alphanumeric() || character == '_';
+    let typed = &before[before.trim_end_matches(in_name).len()..];
+    (!typed.is_empty() && after.starts_with(in_name)).then(|| typed.to_owned())
 }
 
 type Place<'a> = (&'a str, &'a str, &'a str);
