@@ -1,0 +1,148 @@
+//! mise's file tasks: where they are kept, and the arguments their `#USAGE` lines declare.
+
+use std::path::Path;
+
+use crate::declarations::{Kind, Symbol};
+use crate::document::{Document, Span};
+
+/// The folders mise looks in unless told otherwise, as paths from the project's own.
+pub const FOLDERS: [&str; 5] = [
+    "mise-tasks",
+    ".mise-tasks",
+    ".mise/tasks",
+    ".config/mise/tasks",
+    "mise/tasks",
+];
+
+/// The project a task belongs to, which is the folder mise runs it in.
+pub fn project(task: &Path) -> Option<&Path> {
+    task.ancestors().skip(1).find_map(|folder| {
+        let tasks = FOLDERS.iter().find(|tasks| folder.ends_with(tasks))?;
+        folder
+            .ancestors()
+            .nth(Path::new(tasks).components().count())
+    })
+}
+
+/// The variables mise sets from a task's arguments, each declared by the line that describes it.
+pub fn arguments(document: &Document) -> Vec<Symbol> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    for line in document.text().split_inclusive('\n') {
+        let place = start..start + line.trim_end().len();
+        start += line.len();
+        if let Some(name) = usage(line).and_then(variable) {
+            found.push(Symbol {
+                name,
+                kind: Kind::Variable,
+                span: Span {
+                    start: document.point_at(place.start),
+                    end: document.point_at(place.end),
+                },
+                container: None,
+            });
+        }
+    }
+    found
+}
+
+pub fn is_argument(document: &Document, name: &str) -> bool {
+    name.starts_with("usage_")
+        && arguments(document)
+            .iter()
+            .any(|argument| argument.name == name)
+}
+
+/// What a `#USAGE`, `# USAGE` or `# [USAGE]` line says.
+pub fn usage(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('#')?.trim_start();
+    let said = rest
+        .strip_prefix("USAGE")
+        .or_else(|| rest.strip_prefix("[USAGE]"))?;
+    said.starts_with(char::is_whitespace).then(|| said.trim())
+}
+
+/// `usage_dry_run` from `flag "-n --dry-run"`, `usage_file` from `arg "<file>"`.
+fn variable(said: &str) -> Option<String> {
+    let (kind, rest) = said.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let written = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => rest.split_whitespace().next()?,
+    };
+    let name = match kind {
+        "arg" => written
+            .trim_end_matches('…')
+            .trim_end_matches('.')
+            .trim_matches(['<', '>', '[', ']']),
+        "flag" => {
+            let options = || {
+                written
+                    .split_whitespace()
+                    .filter(|word| word.starts_with('-'))
+            };
+            options()
+                .find_map(|option| option.strip_prefix("--"))
+                .or_else(|| options().next()?.strip_prefix('-'))?
+                .trim_end_matches('.')
+        }
+        _ => return None,
+    };
+    let is_name = |character: char| character.is_ascii_alphanumeric() || "-_".contains(character);
+    (!name.is_empty() && name.chars().all(is_name))
+        .then(|| format!("usage_{}", name.replace('-', "_")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_lines_declare_variables() {
+        let document = Document::new(
+            "#!/usr/bin/env bash\n\
+             #MISE description=\"Release\"\n\
+             #USAGE arg \"<version>\" help=\"patch, minor or major\"\n\
+             # USAGE arg \"[files]...\" var=#true\n\
+             # [USAGE] flag \"-n --dry-run\" help=\"Change nothing\"\n\
+             #USAGE flag \"-o --output <file>\"\n\
+             #USAGE flag \"-v\"\n\
+             #USAGE arg <api-key> {\n\
+             #USAGE   choices \"a\" \"b\"\n\
+             #USAGE }\n\
+             #USAGE complete \"version\" run=\"echo\"\n\
+             # NOUSAGE arg \"<no>\"\n\
+             # USAGES arg \"<no>\"\n"
+                .into(),
+        );
+        let names: Vec<_> = arguments(&document)
+            .into_iter()
+            .map(|argument| argument.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "usage_version",
+                "usage_files",
+                "usage_dry_run",
+                "usage_output",
+                "usage_v",
+                "usage_api_key"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_task_belongs_to_the_folder_its_tasks_are_in() {
+        for (task, folder) in [
+            ("/a/mise-tasks/b", Some("/a")),
+            ("/a/mise-tasks/b/c", Some("/a")),
+            ("/a/.config/mise/tasks/b", Some("/a")),
+            ("/a/.mise/tasks/b/c", Some("/a")),
+            ("/a/tasks/b", None),
+            ("/a/mise-tasks", None),
+        ] {
+            assert_eq!(project(Path::new(task)), folder.map(Path::new), "{task}");
+        }
+    }
+}

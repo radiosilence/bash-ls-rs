@@ -8,17 +8,45 @@ use anyhow::Result;
 use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 
 use crate::config::Config;
+use crate::{shebang, tasks};
 
 /// Enough for a large repository; a home folder opened by mistake is given up on.
 const MOST_FOLDERS: usize = 10_000;
 const LIMIT: Duration = Duration::from_secs(10);
 
+/// The hidden folders where projects keep scripts, beside those of mise's tasks. The rest are mostly
+/// caches and copies.
+const HIDDEN: [&str; 8] = [
+    ".github",
+    ".gitlab",
+    ".circleci",
+    ".buildkite",
+    ".devcontainer",
+    ".githooks",
+    ".husky",
+    ".claude/hooks",
+];
+
+/// Scripts that have neither an ending nor a `#!` line, by name.
+const NAMES: [&str; 9] = [
+    ".bash_aliases",
+    ".bash_login",
+    ".bash_logout",
+    ".bash_profile",
+    ".bashrc",
+    ".envrc",
+    ".profile",
+    "APKBUILD",
+    "PKGBUILD",
+];
+
 pub struct Pattern {
     files: GlobMatcher,
     ignored: GlobSet,
-    /// Hidden files and folders are skipped unless the pattern was chosen by hand, since one that
-    /// was may be there for them.
-    skip_hidden: bool,
+    /// Whether the pattern was chosen by hand, which makes it the only thing that says what a script
+    /// is. Otherwise most hidden files and folders are skipped, and a file with no ending is a
+    /// script if its `#!` line says so.
+    is_chosen: bool,
     most: usize,
 }
 
@@ -36,7 +64,7 @@ impl Pattern {
         Ok(Self {
             files: glob(&config.glob_pattern.0)?.compile_matcher(),
             ignored: ignored.build()?,
-            skip_hidden: config.glob_pattern == Config::default().glob_pattern,
+            is_chosen: config.glob_pattern != Config::default().glob_pattern,
             most: config.background_analysis_max_files,
         })
     }
@@ -70,7 +98,15 @@ impl Pattern {
                 let Ok(relative) = path.strip_prefix(root) else {
                     continue;
                 };
-                if self.skip_hidden && entry.file_name().as_encoded_bytes().starts_with(b".") {
+                let name = entry.file_name();
+                let known = NAMES.iter().any(|known| name == *known);
+                if !self.is_chosen && !known && name.as_encoded_bytes().starts_with(b".") {
+                    let kept = HIDDEN.iter().chain(&tasks::FOLDERS).map(Path::new);
+                    folders.extend(
+                        kept.filter(|kept| kept.starts_with(&name))
+                            .map(|kept| folder.join(kept))
+                            .filter(|kept| kept.is_dir() && !self.ignores(root, kept)),
+                    );
                     continue;
                 }
                 let Ok(kind) = entry.file_type() else {
@@ -82,9 +118,7 @@ impl Pattern {
                     kind.is_dir()
                 };
                 if is_folder {
-                    // `folder/**` matches what is in the folder rather than the folder.
-                    if self.ignored.is_match(relative) || self.ignored.is_match(relative.join("_"))
-                    {
+                    if self.ignores(root, &path) {
                         continue;
                     }
                     // A link back into the workspace leads to what is found anyway, and following
@@ -98,9 +132,11 @@ impl Pattern {
                     if is_new {
                         folders.push_back(path);
                     }
-                } else if self.files.is_match(relative)
-                    && !self.ignored.is_match(relative)
+                } else if !self.ignored.is_match(relative)
                     && path.is_file()
+                    && (self.files.is_match(relative)
+                        || !self.is_chosen
+                            && (known || path.extension().is_none() && shebang::is_script(&path)))
                 {
                     found.push(path);
                 }
@@ -108,6 +144,13 @@ impl Pattern {
         }
         found.truncate(self.most);
         found
+    }
+
+    fn ignores(&self, root: &Path, folder: &Path) -> bool {
+        // `folder/**` matches what is in the folder rather than the folder.
+        folder.strip_prefix(root).is_ok_and(|relative| {
+            self.ignored.is_match(relative) || self.ignored.is_match(relative.join("_"))
+        })
     }
 }
 
@@ -183,5 +226,60 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(find(&chosen), [".hidden/x.sh"]);
+    }
+
+    #[test]
+    fn scripts_without_an_ending_are_found_by_what_they_say() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        for (file, text) in [
+            (".envrc", "use mise"),
+            (".secret", "#!/bin/sh"),
+            ("LICENSE", "MIT"),
+            ("PKGBUILD", "pkgname=a"),
+            ("bin/tool", "#!/bin/sh"),
+            ("bin/other", "#!/usr/bin/env python3"),
+            ("mise-tasks/ios/build", "#!/usr/bin/env bash"),
+            ("mise-tasks/release", "#!/usr/bin/env -S usage bash"),
+            ("mise-tasks/icon", "#!/usr/bin/env -S uv run --script"),
+            (".mise/tasks/test", "#!/usr/bin/env bash"),
+            (".mise/installs/tool", "#!/usr/bin/env bash"),
+            (".config/mise/tasks/lint", "#!/usr/bin/env bash"),
+            (".config/other/lint", "#!/usr/bin/env bash"),
+            (".githooks/pre-commit", "#!/bin/sh"),
+            (".github/scripts/check.sh", ""),
+        ] {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        let find = |config: &Config| -> Vec<String> {
+            let mut found: Vec<_> = Pattern::new(config)
+                .unwrap()
+                .find(root, || false)
+                .iter()
+                .map(|path| path.strip_prefix(root).unwrap().display().to_string())
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            find(&Config::default()),
+            [
+                ".config/mise/tasks/lint",
+                ".envrc",
+                ".githooks/pre-commit",
+                ".github/scripts/check.sh",
+                ".mise/tasks/test",
+                "PKGBUILD",
+                "bin/tool",
+                "mise-tasks/ios/build",
+                "mise-tasks/release",
+            ]
+        );
+        let chosen = Config {
+            glob_pattern: crate::config::Trimmed("**/*.sh".into()),
+            ..Config::default()
+        };
+        assert_eq!(find(&chosen), [".github/scripts/check.sh"]);
     }
 }

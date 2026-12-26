@@ -12,7 +12,7 @@ use tree_sitter::Node;
 use crate::document::{Document, Span};
 use crate::functions;
 use crate::shellcheck::directive::Directives;
-use crate::syntax;
+use crate::{syntax, tasks};
 
 pub struct Source {
     /// The whole command.
@@ -306,6 +306,7 @@ pub fn find(document: &Document, uri: &Url, root: Option<&Path>) -> Vec<Source> 
         .as_deref()
         .and_then(Path::parent)
         .into_iter()
+        .chain(file.as_deref().and_then(tasks::project))
         .chain(root)
         .collect();
     let mut sources = Vec::new();

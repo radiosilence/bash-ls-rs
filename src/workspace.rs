@@ -11,6 +11,7 @@ use crate::declarations::{self, Kind, Symbol};
 use crate::document::{Document, Span};
 use crate::rename::{self, Search, Target};
 use crate::sourcing::{self, Source};
+use crate::tasks;
 
 /// Why a script is known, which decides what may replace or drop it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,6 +226,13 @@ impl Workspace {
                 document.exports().to_vec()
             };
             found.extend(symbols.into_iter().map(|symbol| (script.clone(), symbol)));
+        }
+        if let Some(document) = self.document(uri) {
+            for argument in tasks::arguments(document) {
+                if !found.iter().any(|(_, symbol)| symbol.name == argument.name) {
+                    found.push((uri.clone(), argument));
+                }
+            }
         }
         found
     }

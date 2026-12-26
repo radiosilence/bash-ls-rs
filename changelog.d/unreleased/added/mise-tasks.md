@@ -1,0 +1,1 @@
+- **mise tasks know their arguments.** `$usage_version` is completed and leads to the `#USAGE` line that declares it, and ShellCheck no longer says that nothing assigns it.

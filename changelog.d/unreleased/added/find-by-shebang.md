@@ -1,0 +1,1 @@
+- **Scripts with no ending are found before they are opened,** if their `#!` line names a shell, along with whatever they source. Hidden folders that hold scripts, such as `.mise/tasks`, `.githooks` and `.github`, are searched too.

@@ -28,7 +28,7 @@ use crate::words::{self, Manual, Programs};
 use crate::workspace::{self, Origin, Workspace};
 use crate::{
     assists, functions::Functions, inputs, navigation, rename, shebang, shfmt, sourcing, structure,
-    tokens,
+    tasks, tokens,
 };
 
 enum Event {
@@ -269,7 +269,10 @@ impl Server {
                 id: "scripts".into(),
                 method: "workspace/didChangeWatchedFiles".into(),
                 register_options: Some(json!({
-                    "watchers": [{ "globPattern": format!("**/*.{{{}}}", WATCHED.join(",")) }],
+                    "watchers": [
+                        { "globPattern": format!("**/*.{{{}}}", WATCHED.join(",")) },
+                        { "globPattern": format!("**/{{{}}}/**", tasks::FOLDERS.join(",")) },
+                    ],
                 })),
             };
             self.request(
@@ -613,6 +616,10 @@ impl Server {
             Event::Searched { search, found } if search == latest => {
                 tracing::info!("found {} scripts in the workspace", found.len());
                 self.workspace.keep_found(&found);
+                // What they source can have any name, and be anywhere.
+                for uri in &found {
+                    self.workspace.load_sources(uri);
+                }
             }
             Event::Found { .. } | Event::Searched { .. } => {}
         }
@@ -1030,7 +1037,9 @@ impl Server {
     fn rename_target(&self, uri: &Url, position: Position) -> Option<(rename::Target, &Document)> {
         let document = self.workspace.document(uri)?;
         let target = rename::target(document, document.point(position))?;
-        let renames = target.kind == Kind::Function || is_renamable(&target.name);
+        // mise names a task's arguments after its `#USAGE` lines.
+        let renames = target.kind == Kind::Function
+            || (is_renamable(&target.name) && !tasks::is_argument(document, &target.name));
         renames.then_some((target, document))
     }
 

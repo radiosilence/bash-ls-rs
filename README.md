@@ -22,6 +22,8 @@ Everything bash-language-server does, and:
 - **Call hierarchy**, across the scripts that source each other.
 - **Refactoring.** Extract a variable or a function, inline a variable, invert an `if`, split `local x=$(…)`, and replace backticks, `[` or `function f`. Bash makes much depend on where a word is expanded, so each is offered only where the script is known to do the same after it. Splitting `local` is the exception: it is there to stop hiding a failure.
 - **Moving files.** Renaming a script or its folder changes the `source` lines and `# shellcheck source=` directives that find it, and the path in each opens the file. A path that starts with a variable is changed only where the variable is the script's own folder.
+- **Scripts with no ending.** Before they are opened it finds those whose `#!` line names a shell, such as mise's file tasks and git hooks, and what they source, whatever that is called. It looks in hidden folders known to hold scripts, among them `.mise/tasks`, `.githooks` and `.github`.
+- **mise tasks.** The arguments a `#USAGE` line declares are variables: `$usage_version` is completed, its hover and definition are that line, and ShellCheck's warning that nothing assigns it is left out. A relative `source` is also looked for in the folder mise runs the task in.
 - **Semantic tokens** that tell functions, builtins and programs apart. A command that nothing runs has none.
 - **Folding, growing the selection by syntax, a nested outline, and formatting a selection.**
 
@@ -82,7 +84,7 @@ An editor sends these under `bashIde`, or as `initializationOptions`. The enviro
 | --- | --- | --- | --- |
 | `backgroundAnalysisMaxFiles` | `BACKGROUND_ANALYSIS_MAX_FILES` | `500` | How many of the workspace's scripts to read before they are opened; `0` reads none |
 | `backgroundAnalysisIgnore` | | `["**/node_modules/**", "**/.git/**"]` | Paths it leaves out |
-| `globPattern` | `GLOB_PATTERN` | `**/*@(.sh\|.inc\|.bash\|.command)` | Which files are scripts |
+| `globPattern` | `GLOB_PATTERN` | `**/*@(.sh\|.inc\|.bash\|.command)` | Which files are scripts. Setting it turns off the search for scripts with no ending |
 | `includeAllWorkspaceSymbols` | `INCLUDE_ALL_WORKSPACE_SYMBOLS` | `false` | Offer every script's declarations in every other, not only in those that source it |
 | `enableSourceErrorDiagnostics` | `ENABLE_SOURCE_ERROR_DIAGNOSTICS` | `false` | Report a `source` whose file cannot be worked out |
 | `logLevel` | `BASH_IDE_LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error`, written to stderr |
@@ -107,7 +109,7 @@ With [bash-completion](https://github.com/scop/bash-completion) installed, a com
 - References and highlights are those of the one variable or function at the cursor. bash-language-server gives every use of the name.
 - Renaming a function, from its definition or below, also changes calls of it in functions above it. bash-language-server leaves them with the old name. They keep it if they might run before the function is defined, or if the script may not define it.
 - `source "$(dirname "$0")/lib.sh"` is followed, as `source "$folder/lib.sh"` is by both.
-- A sourced file that does not end in `.sh`, `.bash`, `.inc`, `.command` or `.bats` is read again when one that does changes, or when it is opened.
+- A script that does not end in `.sh`, `.bash`, `.inc`, `.command` or `.bats`, and is not in a folder of mise tasks, is read again when one that does changes, or when it is opened.
 - There is no `explainshellEndpoint`: hover shows man pages and `help`, and never sends a command to a website.
 - A `bashIde` setting changes only itself. In bash-language-server, sending any of them puts the rest back to their defaults, whatever the environment says.
 - Formatting edits the lines that change instead of replacing the file, which keeps the cursor and folds where they are.

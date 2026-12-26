@@ -881,3 +881,78 @@ fn formatting_a_selection_leaves_the_rest() {
     );
     assert_eq!(edits[0]["newText"], "echo d\n");
 }
+
+const RELEASE: &str = r#"#!/usr/bin/env bash
+#MISE description="Release"
+#USAGE arg "<version>" help="patch, minor or major"
+#USAGE flag "--dry-run" help="Change nothing"
+source "$MISE_PROJECT_ROOT/scripts/common"
+source scripts/other
+announce "$usage_version"
+"#;
+
+#[test]
+fn a_mise_task_knows_its_arguments_and_what_it_sources() {
+    let mut project = Project::new(&[
+        ("site/mise-tasks/release", RELEASE),
+        ("site/scripts/common", "announce() { echo \"$1\"; }\n"),
+        ("site/scripts/other", "other=1\n"),
+    ]);
+    let task = "site/mise-tasks/release";
+
+    let hover = project.at("textDocument/hover", task, 6, 14);
+    let text = hover["contents"]["value"].as_str().unwrap();
+    assert!(
+        text.contains("**usage_version** - *defined on line 3*"),
+        "{text}"
+    );
+    assert!(text.contains("help=\"patch, minor or major\""), "{text}");
+
+    let declared = project.at("textDocument/definition", task, 6, 14);
+    assert_eq!(place(&declared[0]["range"]), "2:0-2:53");
+    for (line, target) in [(4, "site/scripts/common"), (5, "site/scripts/other")] {
+        let found = project.at("textDocument/definition", task, line, 10);
+        assert_eq!(found[0]["uri"], project.uri(target));
+    }
+
+    let completions = project.at("textDocument/completion", task, 6, 12);
+    let labels: Vec<_> = (completions.as_array().unwrap().iter())
+        .map(|item| item["label"].as_str().unwrap())
+        .filter(|label| label.starts_with("usage_"))
+        .collect();
+    assert_eq!(labels, ["usage_version", "usage_dry_run"]);
+
+    // Its name comes from the `#USAGE` line, so changing it here alone would break the task.
+    let rename = json!({ "position": { "line": 6, "character": 14 }, "newName": "usage_release" });
+    assert_eq!(
+        project.ask("textDocument/rename", task, rename),
+        Value::Null
+    );
+}
+
+#[test]
+fn a_task_that_was_never_opened_is_searched_with_what_it_sources() {
+    let folder = TempDir::new().unwrap();
+    for (name, text) in [
+        ("lib", "announce() { :; }\n"),
+        (
+            "mise-tasks/a",
+            "#!/usr/bin/env bash\nsource \"$MISE_PROJECT_ROOT/lib\"\nannounce\n",
+        ),
+    ] {
+        let path = folder.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let settings = json!({ "shellcheckPath": "" });
+    let mut client = Client::start(client::server(), Some(folder.path()), settings);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let found = client.request("workspace/symbol", json!({ "query": "announce" }));
+        if found.as_array().is_some_and(|found| found.len() == 1) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{found}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
