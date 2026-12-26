@@ -18,6 +18,7 @@ mod shfmt;
 mod sourcing;
 mod structure;
 mod syntax;
+mod tasks;
 mod tokens;
 mod words;
 mod workspace;

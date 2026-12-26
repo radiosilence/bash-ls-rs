@@ -24,7 +24,7 @@ use serde::Deserialize;
 
 use crate::document::Document;
 use crate::process::{self, Finished};
-use crate::shebang;
+use crate::{shebang, tasks};
 
 pub use actions::{actions, unique};
 
@@ -169,6 +169,7 @@ impl Job {
             .as_deref()
             .into_iter()
             .chain(file.as_deref().and_then(Path::parent))
+            .chain(file.as_deref().and_then(tasks::project))
         {
             command.arg(format!("--source-path={}", folder.display()));
         }
@@ -191,13 +192,29 @@ impl Job {
                 Finished::Stopped { timed_out: false } => return Ok(None),
             };
         // It exits with 1 when it has findings, so only its output says whether it worked.
-        let report: Report =
+        let mut report: Report =
             serde_json::from_str(&stdout).with_context(|| format!("it said: {}", stderr.trim()))?;
+        report
+            .comments
+            .retain(|finding| !is_argument(finding, &self.text));
         Ok(Some(Linted {
             findings: report.comments,
             ..nothing
         }))
     }
+}
+
+/// Whether a finding is that nothing assigns a variable (SC2154) which mise sets for the task.
+fn is_argument(finding: &Finding, text: &str) -> bool {
+    finding.code == 2154
+        && finding
+            .message
+            .split_whitespace()
+            .next()
+            .is_some_and(|name| {
+                name.starts_with("usage_")
+                    && tasks::is_argument(&Document::new(text.to_owned()), name)
+            })
 }
 
 #[derive(Deserialize)]

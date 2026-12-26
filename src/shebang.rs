@@ -1,5 +1,9 @@
 //! Which shell a script is for: its ShellCheck directive, its `#!` line, or its extension.
 
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
 use lsp_types::Url;
 
 use crate::shellcheck::directive::Directives;
@@ -13,9 +17,19 @@ pub struct Shell {
 
 pub fn shell(uri: &Url, text: &str) -> Shell {
     match directive(text).or_else(|| shebang(text)) {
+        // `usage bash` reads the arguments and then runs bash. ShellCheck does not know of it.
+        Some(name) if name == "usage" => Shell {
+            name: after_usage(text).unwrap_or_else(|| "bash".into()),
+            stated: false,
+        },
         Some(name) => Shell { name, stated: true },
         None if uri.path().ends_with(".zsh") => Shell {
             name: "zsh".into(),
+            stated: false,
+        },
+        // husky runs its hooks with sh.
+        None if uri.path().contains("/.husky/") => Shell {
+            name: "sh".into(),
             stated: false,
         },
         None => Shell {
@@ -31,6 +45,32 @@ pub fn is_supported(shell: &str) -> bool {
         shell,
         "sh" | "bash" | "dash" | "ksh" | "zsh" | "csh" | "ash" | "busybox"
     )
+}
+
+/// Whether a file's `#!` line names a shell, whatever the file is called.
+pub fn is_script(file: &Path) -> bool {
+    let mut start = Vec::new();
+    let read = File::open(file).and_then(|file| file.take(256).read_to_end(&mut start));
+    if read.is_err() || !start.starts_with(b"#!") {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&start);
+    let shell = match shebang(&text) {
+        Some(name) if name == "usage" => after_usage(&text),
+        name => name,
+    };
+    shell.is_some_and(|shell| is_supported(&shell))
+}
+
+/// The shell in `#!/usr/bin/env -S usage bash` or `usage exec sh`.
+fn after_usage(text: &str) -> Option<String> {
+    let mut words = text.lines().next()?.split_whitespace();
+    words.find(|word| word.rsplit('/').next() == Some("usage"))?;
+    words
+        .find(|word| !matches!(*word, "exec" | "x") && !word.starts_with('-'))?
+        .rsplit('/')
+        .next()
+        .map(str::to_owned)
 }
 
 /// A `shell=` directive, which counts only above the script's first command.
@@ -82,6 +122,10 @@ mod tests {
             ),
             ("a.sh", "echo\n# shellcheck shell=ksh\n", "bash", false),
             ("a.sh", "#!/usr/bin/python3\n", "python3", true),
+            ("a", "#!/usr/bin/env -S usage bash\n", "bash", false),
+            ("a", "#!/usr/bin/env -S usage exec sh\n", "sh", false),
+            (".husky/pre-commit", "npm test\n", "sh", false),
+            ("a", "#!/usr/bin/env -S uv run --script\n", "uv", true),
         ] {
             assert_eq!(
                 shell(path, text),

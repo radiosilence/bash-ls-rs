@@ -28,7 +28,7 @@ use crate::words::{self, Manual, Programs};
 use crate::workspace::{self, Origin, Workspace};
 use crate::{
     assists, functions::Functions, inputs, navigation, rename, shebang, shfmt, sourcing, structure,
-    tokens,
+    tasks, tokens,
 };
 
 enum Event {
@@ -37,7 +37,7 @@ enum Event {
     Found {
         search: usize,
         uri: Url,
-        document: Box<Document>,
+        read: Box<workspace::Read>,
     },
     /// Every script a finished search found.
     Searched {
@@ -269,7 +269,10 @@ impl Server {
                 id: "scripts".into(),
                 method: "workspace/didChangeWatchedFiles".into(),
                 register_options: Some(json!({
-                    "watchers": [{ "globPattern": format!("**/*.{{{}}}", WATCHED.join(",")) }],
+                    "watchers": [
+                        { "globPattern": format!("**/*.{{{}}}", WATCHED.join(",")) },
+                        { "globPattern": format!("**/{{{}}}/**", tasks::FOLDERS.join(",")) },
+                    ],
                 })),
             };
             self.request(
@@ -436,6 +439,7 @@ impl Server {
                             .any(|end| uri.path().ends_with(&format!(".{end}")))
                     })
                     .map(|(uri, _)| uri.clone())
+                    .filter(|uri| !self.workspace.is_current(uri))
                     .collect();
                 for uri in unwatched {
                     self.workspace.refresh(&uri);
@@ -451,7 +455,8 @@ impl Server {
                     if self.workspace.get(&change.uri).is_some() {
                         self.workspace.refresh(&change.uri);
                     } else {
-                        appeared |= change.typ == FileChangeType::CREATED;
+                        // One can be created empty, and say that it is a script later.
+                        appeared |= change.typ != FileChangeType::DELETED;
                     }
                 }
                 if moved {
@@ -574,6 +579,7 @@ impl Server {
                 if stopped() {
                     return;
                 }
+                let modified = workspace::modified(&file);
                 let (Ok(text), Ok(uri)) =
                     (std::fs::read_to_string(&file), Url::from_file_path(&file))
                 else {
@@ -586,7 +592,7 @@ impl Server {
                 let _ = events.send(Event::Found {
                     search,
                     uri,
-                    document: Box::new(Document::new(text)),
+                    read: Box::new((Document::new(text), modified)),
                 });
             }
             let _ = events.send(Event::Searched { search, found });
@@ -605,14 +611,16 @@ impl Server {
                     self.report(linted.uri, linted.version, &linted.findings);
                 }
             }
-            Event::Found {
-                search,
-                uri,
-                document,
-            } if search == latest => self.workspace.insert_found(uri, *document),
+            Event::Found { search, uri, read } if search == latest => {
+                self.workspace.insert_found(uri, *read)
+            }
             Event::Searched { search, found } if search == latest => {
                 tracing::info!("found {} scripts in the workspace", found.len());
                 self.workspace.keep_found(&found);
+                // What they source can have any name, and be anywhere.
+                for uri in &found {
+                    self.workspace.load_sources(uri);
+                }
             }
             Event::Found { .. } | Event::Searched { .. } => {}
         }
@@ -1030,7 +1038,9 @@ impl Server {
     fn rename_target(&self, uri: &Url, position: Position) -> Option<(rename::Target, &Document)> {
         let document = self.workspace.document(uri)?;
         let target = rename::target(document, document.point(position))?;
-        let renames = target.kind == Kind::Function || is_renamable(&target.name);
+        // mise names a task's arguments after its `#USAGE` lines.
+        let renames = target.kind == Kind::Function
+            || (is_renamable(&target.name) && !tasks::is_argument(document, &target.name));
         renames.then_some((target, document))
     }
 

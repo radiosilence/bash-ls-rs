@@ -11,6 +11,7 @@ use lsp_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::declarations::{Kind, Symbol};
+use crate::tasks;
 use crate::words::{self, Programs};
 use crate::workspace::{self, Workspace};
 
@@ -198,7 +199,10 @@ pub fn describe(
     } else {
         format!("in {}", relative(uri, from))
     };
-    let comment = workspace::comment_above(document, row)
+    let argument = document.line(row).and_then(tasks::usage);
+    let comment = argument
+        .map(str::to_owned)
+        .or_else(|| workspace::comment_above(document, row))
         .map(|comment| format!("\n\n```txt\n{comment}\n```"))
         .unwrap_or_default();
     Some(markdown(format!(

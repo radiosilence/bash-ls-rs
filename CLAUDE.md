@@ -45,6 +45,7 @@ One loop in `src/server.rs` owns every script, parses it and answers from it. Wh
 - `workspace.rs`, `sourcing.rs`, `discovery.rs`: every known script, what sources what, and the search for unopened ones.
 - `shellcheck/`, `shfmt.rs`, `words.rs`, `process.rs`: the programs it runs.
 - `completion.rs`, `config.rs`, `shebang.rs`: completion, settings and which shell a script is for.
+- `tasks.rs`: where mise keeps file tasks, and the arguments they declare.
 
 ## Invariants
 
