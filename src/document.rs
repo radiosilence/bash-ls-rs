@@ -3,12 +3,14 @@
 //! Everything inside works in tree-sitter's points, whose columns are bytes. The protocol counts
 //! UTF-16 code units, so a position is converted as it enters a document and as it leaves.
 
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 
 use lsp_types::{Position, Range, TextDocumentContentChangeEvent};
 use tree_sitter::{Node, Point, Tree};
 
 use crate::declarations::{self, Symbol};
+use crate::functions;
 use crate::inputs::{self, Input};
 use crate::syntax;
 
@@ -42,6 +44,9 @@ pub struct Document {
     inputs: HashMap<usize, Input>,
     /// What a script that sources this one gets: the last declaration of each name.
     exports: Vec<Symbol>,
+    outline: OnceCell<Vec<Symbol>>,
+    commands: OnceCell<HashSet<String>>,
+    sourcing: OnceCell<usize>,
 }
 
 impl Document {
@@ -53,6 +58,9 @@ impl Document {
             tree,
             inputs: HashMap::new(),
             exports: Vec::new(),
+            outline: OnceCell::new(),
+            commands: OnceCell::new(),
+            sourcing: OnceCell::new(),
         };
         document.inputs = inputs::collect(&document);
         document.exports = declarations::exports(&document);
@@ -69,6 +77,39 @@ impl Document {
 
     pub fn exports(&self) -> &[Symbol] {
         &self.exports
+    }
+
+    /// Everything it declares, as `declarations::outline` finds it.
+    pub fn outline(&self) -> &[Symbol] {
+        self.outline.get_or_init(|| declarations::outline(self))
+    }
+
+    /// The name of every command it runs.
+    pub fn commands(&self) -> &HashSet<String> {
+        self.commands.get_or_init(|| {
+            let mut names = HashSet::new();
+            let mut sourcing = 0;
+            syntax::walk(self.root(), |node, _| {
+                if node.kind() == "command"
+                    && let Some(name) = functions::command_name(node)
+                {
+                    let name = self.source(name);
+                    sourcing += usize::from(matches!(name, "source" | "."));
+                    if !names.contains(name) {
+                        names.insert(name.to_owned());
+                    }
+                }
+                true
+            });
+            let _ = self.sourcing.set(sourcing);
+            names
+        })
+    }
+
+    /// How many times it sources something.
+    pub fn sourcing(&self) -> usize {
+        self.commands();
+        self.sourcing.get().copied().unwrap_or_default()
     }
 
     pub fn source(&self, node: Node) -> &str {

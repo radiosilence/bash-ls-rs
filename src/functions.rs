@@ -7,7 +7,7 @@ use std::fmt::Write;
 use lsp_types::Url;
 use tree_sitter::{Node, Point};
 
-use crate::declarations::{self, Kind};
+use crate::declarations::Kind;
 use crate::document::{Document, Span};
 use crate::syntax;
 use crate::workspace::Workspace;
@@ -302,7 +302,7 @@ impl<'w> Functions<'w> {
                 continue;
             };
             let symbols = if script == *uri {
-                declarations::outline(document)
+                document.outline().to_vec()
             } else {
                 document.exports().to_vec()
             };

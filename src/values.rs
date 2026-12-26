@@ -26,13 +26,7 @@ pub fn of(workspace: &Workspace, uri: &Url, position: Position) -> Option<Vec<St
     if let Some(choices) = tasks::choices(document, &word) {
         return Some(choices);
     }
-    if !checks::is_settled(workspace, uri)
-        || workspace
-            .related(uri)
-            .iter()
-            .filter_map(|uri| workspace.document(uri))
-            .any(|document| sets_by_name(document, &word) || is_shared(document, &word))
-    {
+    if !checks::is_settled(workspace, uri) {
         return None;
     }
     let mut values = Vec::new();
@@ -63,7 +57,14 @@ pub fn of(workspace: &Workspace, uri: &Url, position: Position) -> Option<Vec<St
             distinct.push(value);
         }
     }
-    (1..=MOST).contains(&distinct.len()).then_some(distinct)
+    if !(1..=MOST).contains(&distinct.len()) {
+        return None;
+    }
+    // Last, as these read every script it runs with from end to end.
+    let related = workspace.related(uri);
+    let mut documents = related.iter().filter_map(|uri| workspace.document(uri));
+    (!documents.any(|document| sets_by_name(document, &word) || is_shared(document, &word)))
+        .then_some(distinct)
 }
 
 /// Whether a command that takes the names of variables is given this one, so sets it unseen.

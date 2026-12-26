@@ -11,7 +11,7 @@ use lsp_types::{
 use tree_sitter::{Node, Point};
 
 use crate::completion::relative;
-use crate::declarations::{self, Kind, Symbol};
+use crate::declarations::{Kind, Symbol};
 use crate::document::{Document, Span};
 use crate::functions::{self, Function, Functions};
 use crate::mise::{self, Tasks};
@@ -515,11 +515,10 @@ fn is_one(argument: Node, document: &Document) -> bool {
 
 // Commands.
 
-fn functions_in(document: &Document) -> impl Iterator<Item = String> {
-    declarations::outline(document)
-        .into_iter()
+fn functions_in(document: &Document) -> impl Iterator<Item = String> + '_ {
+    (document.outline().iter())
         .filter(|symbol| symbol.kind == Kind::Function)
-        .map(|symbol| symbol.name)
+        .map(|symbol| symbol.name.clone())
 }
 
 /// The names `alias` gives, in every script that can run with this one.
@@ -529,7 +528,7 @@ fn aliases(workspace: &Workspace, uri: &Url) -> HashSet<String> {
         let Some(document) = workspace.document(&uri) else {
             continue;
         };
-        if !document.text().contains("alias") {
+        if !document.commands().contains("alias") {
             continue;
         }
         for (command, name) in calls(document) {
@@ -546,29 +545,22 @@ fn aliases(workspace: &Workspace, uri: &Url) -> HashSet<String> {
 
 /// Whether what a script and those it runs with define is all there to be read.
 pub fn is_settled(workspace: &Workspace, uri: &Url) -> bool {
-    workspace.related(uri).iter().all(|uri| {
-        workspace
-            .get(uri)
-            .is_some_and(|script| is_plain(script, &calls(&script.document)))
-    })
+    workspace
+        .related(uri)
+        .iter()
+        .all(|uri| workspace.get(uri).is_some_and(is_plain))
 }
 
 /// Whether what a script can call is all in the scripts that are known.
-fn is_plain(script: &Script, calls: &[(Node, Node)]) -> bool {
+fn is_plain(script: &Script) -> bool {
     let document = &script.document;
-    let mut sourcing = 0;
-    let mut builds_names = false;
-    for (_, name) in calls {
-        match document.source(*name) {
-            "source" | "." => sourcing += 1,
-            "eval" | "enable" => builds_names = true,
-            _ => {}
-        }
-    }
+    let builds_names = ["eval", "enable"]
+        .iter()
+        .any(|name| document.commands().contains(*name));
     // One whose directive says to ignore it is not among the sources.
     !builds_names
         && !document.text().contains("unset -f")
-        && sourcing == script.sources.len()
+        && document.sourcing() == script.sources.len()
         && script.sources.iter().all(|source| source.target.is_ok())
 }
 

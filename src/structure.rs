@@ -6,7 +6,7 @@ use lsp_types::{
 };
 use tree_sitter::Node;
 
-use crate::declarations::{self, Kind, Symbol};
+use crate::declarations::{Kind, Symbol};
 use crate::document::{Document, Span};
 use crate::functions;
 use crate::syntax;
@@ -117,7 +117,7 @@ pub fn selection(document: &Document, position: Position) -> SelectionRange {
 
 /// The outline, with what a function declares inside it.
 pub fn tree(document: &Document) -> Vec<DocumentSymbol> {
-    let mut symbols = declarations::outline(document).into_iter().peekable();
+    let mut symbols = document.outline().iter().cloned().peekable();
     let mut tree = Vec::new();
     while let Some(symbol) = symbols.next() {
         tree.push(branch(document, symbol, &mut symbols));
