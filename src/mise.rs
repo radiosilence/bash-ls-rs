@@ -12,7 +12,7 @@ use crate::syntax;
 use crate::tasks::{self, FOLDERS};
 
 /// The files mise reads in a project, and in each folder above it.
-const CONFIGS: [&str; 11] = [
+const CONFIGS: [&str; 14] = [
     "mise.toml",
     ".mise.toml",
     "mise.local.toml",
@@ -24,6 +24,9 @@ const CONFIGS: [&str; 11] = [
     "mise/config.local.toml",
     ".mise/config.local.toml",
     ".config/mise/config.local.toml",
+    ".config/mise.local.toml",
+    ".config/mise/mise.toml",
+    ".config/mise/mise.local.toml",
 ];
 
 /// The flags of `mise run` that take no value.
@@ -123,6 +126,7 @@ impl Tasks {
             (".mise", "config."),
             (".config", "mise."),
             (".config/mise", "config."),
+            (".config/mise", "mise."),
         ] {
             let entries = std::fs::read_dir(folder.join(within));
             for entry in entries.into_iter().flatten().flatten() {
@@ -135,7 +139,9 @@ impl Tasks {
                 }
             }
         }
-        self.read_more(&folder.join(".config/mise/conf.d"));
+        for more in ["mise/conf.d", ".mise/conf.d", ".config/mise/conf.d"] {
+            self.read_more(&folder.join(more));
+        }
         for tasks in FOLDERS {
             let tasks = folder.join(tasks);
             self.read_folder(&tasks, &tasks);
@@ -192,8 +198,13 @@ impl Tasks {
                     (key.trim() == name).then(|| value.trim())
                 })
             };
-            for alias in setting("alias")
+            // Other languages have other comments.
+            self.complete &= !text
+                .lines()
+                .any(|line| line.contains("MISE") && tasks::marked(line, "MISE").is_none());
+            for alias in ["alias", "aliases"]
                 .into_iter()
+                .filter_map(setting)
                 .flat_map(|names| names.split(','))
             {
                 let alias = alias.trim_matches(|character| "[]\"' ".contains(character));

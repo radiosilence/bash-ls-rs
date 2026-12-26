@@ -46,6 +46,8 @@ enum Event {
     Searched {
         search: usize,
         found: HashSet<Url>,
+        /// Whether there are no others.
+        is_all: bool,
     },
 }
 
@@ -448,8 +450,10 @@ impl Server {
                 if let Some(linter) = &mut self.linter {
                     linter.cancel(&uri);
                 }
+                let mut affected = self.beside(&uri);
                 self.workspace.close(&uri);
-                self.recheck(Some(&uri));
+                affected.extend(self.beside(&uri));
+                self.recheck(affected);
                 self.publish(uri, Vec::new(), None);
             }
             "workspace/didChangeWatchedFiles" => {
@@ -498,6 +502,10 @@ impl Server {
                     for uri in &open {
                         self.check(uri);
                     }
+                    if !stale.is_empty() {
+                        let others = self.findings.keys().filter(|uri| !open.contains(uri));
+                        self.recheck(others.cloned().collect());
+                    }
                 }
                 // Which files count as scripts is for the search to say.
                 if appeared && self.configured {
@@ -520,6 +528,8 @@ impl Server {
 
     fn edit(&mut self, uri: Url, version: i32, document: Document) {
         self.open.insert(uri.clone(), version);
+        // The edit can be what parts them.
+        let mut affected = self.beside(&uri);
         self.workspace.insert(uri.clone(), document, Origin::Editor);
         self.workspace.load_sources(&uri);
         // The edits these hold are for the text before.
@@ -527,20 +537,20 @@ impl Server {
         if self.configured {
             self.check(&uri);
         }
-        self.recheck(Some(&uri));
+        affected.extend(self.beside(&uri));
+        self.recheck(affected);
     }
 
-    /// Reports again on the other open scripts that run with `changed`, or on every one, without
-    /// linting them again.
-    fn recheck(&mut self, changed: Option<&Url>) {
-        let affected: Vec<Url> = (self.findings.keys())
-            .filter(|uri| {
-                changed.is_none_or(|changed| {
-                    *uri != changed && self.workspace.related(uri).contains(changed)
-                })
-            })
+    /// The other open scripts that run with `uri`.
+    fn beside(&self, uri: &Url) -> HashSet<Url> {
+        (self.findings.keys())
+            .filter(|other| *other != uri && self.workspace.related(other).contains(uri))
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    /// Reports again on open scripts without linting them again.
+    fn recheck(&mut self, affected: HashSet<Url>) {
         for uri in affected {
             if let Some((version, findings)) = self.findings.remove(&uri) {
                 self.report(uri, version, findings);
@@ -619,7 +629,6 @@ impl Server {
     fn search(&mut self) {
         let search = self.search.fetch_add(1, Ordering::Relaxed) + 1;
         let Some(root) = self.workspace.root().map(Path::to_owned) else {
-            self.searched = true;
             return;
         };
         let pattern = match Pattern::new(&self.config) {
@@ -629,7 +638,7 @@ impl Server {
         let (latest, events) = (self.search.clone(), self.events.clone());
         std::thread::spawn(move || {
             let stopped = || latest.load(Ordering::Relaxed) != search;
-            let files: Vec<PathBuf> = pattern.find(&root, stopped);
+            let (files, is_all) = pattern.find(&root, stopped);
             let mut found = HashSet::new();
             for file in files {
                 if stopped() {
@@ -651,7 +660,11 @@ impl Server {
                     read: Box::new((Document::new(text), modified)),
                 });
             }
-            let _ = events.send(Event::Searched { search, found });
+            let _ = events.send(Event::Searched {
+                search,
+                found,
+                is_all,
+            });
         });
     }
 
@@ -670,15 +683,19 @@ impl Server {
             Event::Found { search, uri, read } if search == latest => {
                 self.workspace.insert_found(uri, *read)
             }
-            Event::Searched { search, found } if search == latest => {
+            Event::Searched {
+                search,
+                found,
+                is_all,
+            } if search == latest => {
                 tracing::info!("found {} scripts in the workspace", found.len());
                 self.workspace.keep_found(&found);
                 // What they source can have any name, and be anywhere.
                 for uri in &found {
                     self.workspace.load_sources(uri);
                 }
-                self.searched = true;
-                self.recheck(None);
+                self.searched = is_all;
+                self.recheck(self.findings.keys().cloned().collect());
             }
             Event::Found { .. } | Event::Searched { .. } => {}
         }
@@ -866,7 +883,10 @@ impl Server {
                 }
                 let fixes = reported.iter().filter(|reported| reported.fix.is_some());
                 if context.only.is_some() || fixes.count() > 1 {
-                    actions.extend(shellcheck::fix_all(uri, reported));
+                    let document = self.workspace.document(uri);
+                    actions.extend(
+                        document.and_then(|document| shellcheck::fix_all(uri, document, reported)),
+                    );
                 }
                 if let Some(only) = &context.only {
                     actions.retain(|action| match action {

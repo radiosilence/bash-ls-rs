@@ -120,7 +120,11 @@ fn fix(finding: &Finding, document: &Document) -> Option<Vec<TextEdit>> {
 }
 
 /// Every fix that touches nothing an earlier one does, as one action.
-pub fn fix_all(uri: &Url, reported: &[Reported]) -> Option<CodeActionOrCommand> {
+pub fn fix_all(
+    uri: &Url,
+    document: &Document,
+    reported: &[Reported],
+) -> Option<CodeActionOrCommand> {
     let mut edits: Vec<TextEdit> = Vec::new();
     for fix in reported.iter().filter_map(|reported| reported.fix.as_ref()) {
         let apart = fix.iter().all(|new| {
@@ -128,9 +132,36 @@ pub fn fix_all(uri: &Url, reported: &[Reported]) -> Option<CodeActionOrCommand> 
                 .iter()
                 .all(|edit| new.range.end < edit.range.start || edit.range.end < new.range.start)
         });
-        if apart {
+        // ShellCheck counts columns wrong in backticks within backticks.
+        let is_placed = fix.iter().all(|new| {
+            document
+                .node_at(document.point(new.range.start))
+                .is_some_and(|node| {
+                    syntax::ancestors(node).all(|node| !document.source(node).starts_with('`'))
+                })
+        });
+        if apart && is_placed {
             edits.extend(fix.iter().cloned());
         }
+    }
+    // It can be run on every save, unseen, so what it leaves has to parse.
+    let mut text = document.text().to_owned();
+    let mut placed: Vec<_> = edits
+        .iter()
+        .map(|edit| {
+            let offset = |position| document.offset(document.point(position));
+            (
+                offset(edit.range.start)..offset(edit.range.end),
+                &edit.new_text,
+            )
+        })
+        .collect();
+    placed.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
+    for (range, new) in placed {
+        text.replace_range(range, new);
+    }
+    if !document.root().has_error() && syntax::parse(&text).root_node().has_error() {
+        return None;
     }
     (!edits.is_empty()).then(|| {
         CodeActionOrCommand::CodeAction(CodeAction {

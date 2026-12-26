@@ -31,7 +31,7 @@ pub fn of(workspace: &Workspace, uri: &Url, position: Position) -> Option<Vec<St
             .related(uri)
             .iter()
             .filter_map(|uri| workspace.document(uri))
-            .any(|document| sets_by_name(document, &word))
+            .any(|document| sets_by_name(document, &word) || is_shared(document, &word))
     {
         return None;
     }
@@ -103,6 +103,57 @@ fn sets_by_name(document: &Document, name: &str) -> bool {
         !sets
     });
     sets
+}
+
+/// Whether a function uses a variable that is not its own. It may then be the local one of whatever
+/// calls it, and set there or read from there.
+fn is_shared(document: &Document, name: &str) -> bool {
+    let mut declares = false;
+    let mut shares = false;
+    let mut in_functions: Vec<(usize, bool)> = Vec::new();
+    syntax::walk(document.root(), |node, _| {
+        if node.kind() == "variable_name"
+            && document.source(node) == name
+            && let Some(function) = syntax::ancestor(node, &["function_definition"])
+        {
+            let declared = syntax::ancestor(node, &["declaration_command"]).is_some_and(|at| {
+                ["local", "declare", "typeset"]
+                    .iter()
+                    .any(|word| document.source(at).starts_with(word))
+            });
+            match in_functions.iter_mut().find(|(id, _)| *id == function.id()) {
+                Some((_, is_own)) => *is_own |= declared,
+                None => in_functions.push((function.id(), declared)),
+            }
+        }
+        true
+    });
+    for (_, is_own) in in_functions {
+        declares |= is_own;
+        shares |= !is_own;
+    }
+    declares && shares
+}
+
+/// Whether something runs a function other than by its name, as `retry name` or `"$@"` does.
+fn is_passed_on(document: &Document, name: &str) -> bool {
+    let mut passed = false;
+    syntax::walk(document.root(), |node, _| {
+        if node.kind() == "command" {
+            let called = node.child_by_field_name("name");
+            passed |= called.is_some_and(|called| document.source(called).contains(['$', '`']))
+                || functions::arguments(node).into_iter().any(|argument| {
+                    document
+                        .source(argument)
+                        .split(|character: char| {
+                            !(character.is_alphanumeric() || "_-.:".contains(character))
+                        })
+                        .any(|word| word == name)
+                });
+        }
+        !passed
+    });
+    passed
 }
 
 enum Write<'t> {
@@ -189,7 +240,11 @@ fn argument(
         return None;
     }
     let mut values: Vec<String> = Vec::new();
-    if checks::definitions(workspace, uri).get(document.source(name)) != Some(&1) {
+    let related = workspace.related(uri);
+    let mut documents = related.iter().filter_map(|uri| workspace.document(uri));
+    if checks::definitions(workspace, uri).get(document.source(name)) != Some(&1)
+        || documents.any(|other| is_passed_on(other, document.source(name)))
+    {
         return None;
     }
     for called in workspace.references(uri, document.position(name.start_position())) {

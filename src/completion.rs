@@ -136,7 +136,7 @@ pub fn complete(
             options: None,
         };
     }
-    if let Some(word) = word.as_deref().filter(|word| word.len() > 1) {
+    if let Some(word) = word.as_deref().filter(|word| !word.is_empty()) {
         let known: HashSet<String> = items.iter().map(|item| item.label.clone()).collect();
         let others = unsourced(workspace, uri, before, word, is_bash);
         items.extend(

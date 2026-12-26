@@ -205,7 +205,7 @@ impl Workspace {
     }
 
     /// What `uri` sources, directly or not, in the order it is reached.
-    fn reachable(&self, uri: &Url) -> Vec<Url> {
+    pub fn reachable(&self, uri: &Url) -> Vec<Url> {
         fn follow(workspace: &Workspace, uri: &Url, seen: &mut indexmap::IndexSet<Url>) {
             for sourced in workspace
                 .scripts

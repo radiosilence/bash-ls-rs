@@ -1065,11 +1065,18 @@ fn fewer_processes(
         ("cat", [file])
             if is_bash
                 && match functions::arguments(command)[0] {
-                    word if word.kind() == "string" => !functions::is_many(word, document),
+                    // `cat -` reads standard input, and a variable alone could hold that.
+                    word if word.kind() == "string" => {
+                        !functions::is_many(word, document)
+                            && syntax::named_children(word).into_iter().any(|part| {
+                                part.kind() == "string_content" && document.source(part) != "-"
+                            })
+                            && !file.starts_with("\"-")
+                    }
                     word if word.kind() == "word" => {
                         !file.starts_with('-') && !file.contains(['*', '?', '[', '{', '~'])
                     }
-                    word => word.kind() == "raw_string",
+                    word => word.kind() == "raw_string" && !file.starts_with("'-"),
                 } =>
         {
             Some(("Read with `$(<…)`", (Span::of(node), format!("$(<{file})"))))

@@ -70,7 +70,8 @@ impl Pattern {
     }
 
     /// The matching files under `root`, those nearest to it first. Stops when `stopped` says so.
-    pub fn find(&self, root: &Path, stopped: impl Fn() -> bool) -> Vec<PathBuf> {
+    /// With them, whether they are all there are.
+    pub fn find(&self, root: &Path, stopped: impl Fn() -> bool) -> (Vec<PathBuf>, bool) {
         let deadline = Instant::now() + LIMIT;
         let mut found = Vec::new();
         let mut folders = VecDeque::from([root.to_owned()]);
@@ -86,14 +87,17 @@ impl Pattern {
             })
         };
         let mut read = 0;
+        let mut is_all = true;
         while let Some(folder) = folders.pop_front() {
             if found.len() >= self.most || stopped() {
+                is_all = false;
                 break;
             }
             if read >= MOST_FOLDERS || Instant::now() >= deadline {
                 tracing::warn!(
                     "stopped looking for scripts after {read} folders; name large ones in backgroundAnalysisIgnore"
                 );
+                is_all = false;
                 break;
             }
             read += 1;
@@ -155,8 +159,9 @@ impl Pattern {
                 }
             }
         }
+        is_all &= found.len() <= self.most;
         found.truncate(self.most);
-        found
+        (found, is_all)
     }
 
     fn ignores(&self, root: &Path, folder: &Path) -> bool {
@@ -217,7 +222,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), outside.path().join("again")).unwrap();
 
         let find = |config: &Config| -> Vec<String> {
-            let found = Pattern::new(config).unwrap().find(root, || false);
+            let found = Pattern::new(config).unwrap().find(root, || false).0;
             found
                 .iter()
                 .map(|path| path.strip_prefix(root).unwrap().display().to_string())
@@ -272,6 +277,7 @@ mod tests {
             let mut found: Vec<_> = Pattern::new(config)
                 .unwrap()
                 .find(root, || false)
+                .0
                 .iter()
                 .map(|path| path.strip_prefix(root).unwrap().display().to_string())
                 .collect();

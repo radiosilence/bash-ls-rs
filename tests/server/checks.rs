@@ -80,17 +80,17 @@ fn said(text: &str) -> Vec<String> {
 fn a_call_with_too_few_or_too_many_arguments_is_reported() {
     let script = |call: &str| {
         format!(
-            "#!/bin/bash\ngreet() {{\n  local name=$1\n  local greeting=$2\n  echo \"$greeting $name\"\n}}\n{call}\n"
+            "#!/bin/bash\ngreet() {{\n  local name=${{1:?}}\n  local greeting=${{2:?}}\n  echo \"$greeting $name\"\n}}\n{call}\n"
         )
     };
     for (call, message) in [
         (
             "greet",
-            Some("missing-argument: `greet` also takes `name` and `greeting`."),
+            Some("missing-argument: `greet` fails without `name` and `greeting`."),
         ),
         (
             "greet \"$x\"",
-            Some("missing-argument: `greet` also takes `greeting`."),
+            Some("missing-argument: `greet` fails without `greeting`."),
         ),
         ("greet a b", None),
         ("greet a b >/dev/null", None),
@@ -119,33 +119,40 @@ fn a_call_with_too_few_or_too_many_arguments_is_reported() {
 }
 
 #[test]
-fn a_function_that_asks_about_its_arguments_can_go_without() {
+fn an_argument_can_be_left_out_unless_the_function_asks_for_it() {
     for body in [
         "local a=$1 b=${2:-x}; echo \"$a$b\"",
-        "local a=$1 b=$2; [ -n \"$b\" ] && echo \"$a\"",
-        "local a=$1 b=$2; [[ $b ]] && echo \"$a\"",
-        "local a=$1 b=$2; echo \"$a${b:+x}\"",
-        "local a=$1 b=$2; case $b in x) echo \"$a\" ;; esac",
-        "local a=$1 b=$2; if test -z \"$b\"; then echo \"$a\"; fi",
-        "[ $# -lt 2 ] && return; local a=$1 b=$2; echo \"$a$b\"",
-        "local a=$1 b=$2; eval \"$a\"; echo \"$b\"",
-        "local a=$1; shift; echo \"$a\" \"$@\"",
-        "echo \"$1\" \"$2\"",
-        "local a=$1 b=$2; ls ${b} \"$a\"",
-        "local a=$1 b=$2; $b ls \"$a\"",
-        "local a=$1 b=$2; for x in $b; do ls \"$a\"; done",
-        "local a=$1 b=$2; case $a in one) ls ;; *) rm \"$b\" ;; esac",
-        "local a=$1 b=$2; ls \"$a\" || return; rm \"$b\"",
-        "local a=$1 b=$2; ls \"$a\" && rm \"$b\"",
-        "local a=$1 b=$2; ls $b \"$a\"",
+        "local a=$1 b=$2; cp \"$a\" \"$b\"",
+        "if x; then echo \"${2:?}\"; fi",
+        "x && echo \"${2:?}\"",
+        "x && return; echo \"${2:?}\"",
+        "(echo \"${2:?}\")",
+        "[ $# -lt 2 ] && return; echo \"${2:?}\"",
+        "set $1; echo \"${2:?}\"",
+        "shift; echo \"${2:?}\"",
+        "eval \"$1\"; echo \"${2:?}\"",
     ] {
         let script = format!("#!/bin/bash\nf() {{ {body}; }}\nf one\n");
         assert_eq!(said(&script), [""; 0], "{body}");
     }
+    for ignored in [
+        // Only the redirect uses it.
+        "f() { cat; } <<<\"$1\"\nf one",
+        "f() { set $1; echo \"$2\"; }\nf one two three",
+        // The program may be there.
+        "if ! command -v f; then f() { echo \"$1\"; }; fi\nf one two",
+        "command -v f || f() { echo \"$1\"; }\nf one two",
+    ] {
+        assert_eq!(
+            said(&format!("#!/bin/bash\n{ignored}\n")),
+            [""; 0],
+            "{ignored}"
+        );
+    }
     let buried = "#!/bin/bash\nf() { local a=$1 b=$HOME/x/$2; echo \"$a$b\"; }\nf one two\n";
     assert_eq!(said(buried), [""; 0]);
     let needs = "#!/bin/bash\nf() { local a=$1 b=${2:?}; echo \"$a$b\"; }\nf one\n";
-    assert_eq!(said(needs), ["missing-argument: `f` also takes `b`."]);
+    assert_eq!(said(needs), ["missing-argument: `f` fails without `b`."]);
 }
 
 #[test]
@@ -174,6 +181,8 @@ fn a_misspelt_command_is_reported_with_what_was_meant() {
         "alias anounce=announce\nanounce",
         "export PATH=\"$PWD/bin:$PATH\"\nanounce",
         "gprintf x",
+        "apt_get() { apt-get -y; }\napt_get",
+        "announced() { anounced; }\nannounced",
         "\"$x\"",
     ] {
         let text = format!("#!/bin/bash\nannounce() {{ echo hi; }}\n{quiet}\n");
@@ -256,14 +265,14 @@ fn a_change_to_a_library_is_seen_where_it_is_used() {
     let library = project.uri("log.sh");
     project.client.open(&library, LIBRARY);
     let text = LIBRARY
-        .replace("what=$1\n", "what=$1 where=$2\n")
+        .replace("what=$1\n", "what=$1 where=${2:?}\n")
         .replace("\"$what\"", "\"$what$where\"");
     project.client.change(&library, json!([{ "text": text }]));
     let uri = project.uri("a.sh");
     let told = std::iter::repeat_with(|| project.client.diagnostics(&uri, 1))
         .find(|findings| !findings.is_empty())
         .unwrap();
-    assert_eq!(told[0]["message"], "`announce` also takes `where`.");
+    assert_eq!(told[0]["message"], "`announce` fails without `where`.");
 
     // Closed without saving, it is as it was.
     let document = json!({ "textDocument": { "uri": library } });
@@ -283,19 +292,20 @@ fn everything_can_be_fixed_at_once() {
     let folder = TempDir::new().unwrap();
     let uri = uri(&folder.path().join("a.sh"));
     let mut client = Client::start(client::server(), Some(folder.path()), json!({}));
-    let text = "#!/bin/sh\nread -r a b\necho $a\nrm $b\n";
+    // ShellCheck misplaces its fixes in the last line.
+    let text = "#!/bin/sh\nread -r a b\necho $a\nrm $b\nrm `echo \\`ls $a\\``\n";
     client.open(&uri, text);
     while client.diagnostics(&uri, 1).len() < 2 {}
     let params = json!({
         "textDocument": { "uri": uri },
-        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 4, "character": 0 } },
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 5, "character": 0 } },
         "context": { "diagnostics": [], "only": ["source.fixAll"] },
     });
     let actions = client.request("textDocument/codeAction", params);
     assert_eq!(actions.as_array().unwrap().len(), 1, "{actions:#}");
     assert_eq!(
         apply(text, &actions[0]["edit"]["changes"][&uri]),
-        "#!/bin/sh\nread -r a b\necho \"$a\"\nrm \"$b\"\n"
+        "#!/bin/sh\nread -r a b\necho \"$a\"\nrm \"$b\"\nrm `echo \\`ls $a\\``\n"
     );
 }
 
@@ -391,7 +401,7 @@ fn mise_tasks_are_known_by_name() {
 fn a_program_is_not_started_where_the_shell_will_do() {
     let shell = "#!/bin/bash\n";
     for (from, title, to) in [
-        ("x=$(cat \"$file\")", "Read with `$(<…)`", "x=$(<\"$file\")"),
+        ("x=$(cat \"$d/a\")", "Read with `$(<…)`", "x=$(<\"$d/a\")"),
         ("x=$(basename \"$0\")", "Use `${0##*/}`", "x=${0##*/}"),
         (
             "for i in $(seq 3); do :; done",
@@ -409,6 +419,11 @@ fn a_program_is_not_started_where_the_shell_will_do() {
         ("ls | sort | uniq", "", ""),
         ("x=$(cat \"$d\"/*.conf)", "", ""),
         ("x=$(cat \"$@\")", "", ""),
+        // `-` is standard input.
+        ("x=$(cat \"$file\")", "", ""),
+        ("x=$(cat \"${1:--}\")", "", ""),
+        ("x=$(cat \"-\")", "", ""),
+        ("x=$(cat '-')", "", ""),
     ] {
         let text = format!("{shell}{from}\n");
         let mut project = Project::new(&[("a.sh", &text)]);
@@ -446,6 +461,7 @@ fn what_sets_a_variable_unseen_leaves_its_values_unsaid() {
         "declare -n other=mode",
         "eval \"$x\"",
         ". \"$x\"",
+        "f() { local mode; g; }; g() { mode=slow; }",
     ] {
         let text = format!("#!/bin/bash\nmode=fast\n{sets}\necho \"$mode\"\n");
         let mut project = Project::new(&[("a.sh", &text)]);
@@ -496,4 +512,92 @@ fn what_goes_above_a_command_goes_below_what_shellcheck_is_told() {
     let fixes = project.fixes("a.sh", &finding);
     assert_eq!(fixes.len(), 1);
     assert_eq!(fixes[0]["title"], "Create function `publish`");
+}
+
+#[test]
+fn a_function_run_by_another_has_arguments_unseen() {
+    for runs in ["retry go slow", "\"$@\"", "trap 'go slow' EXIT"] {
+        let text =
+            format!("#!/bin/bash\ngo() {{ local mode=$1; echo \"$mode\"; }}\ngo fast\n{runs}\n");
+        let mut project = Project::new(&[("a.sh", &text)]);
+        let params = json!({
+            "textDocument": { "uri": project.uri("a.sh") },
+            "position": position(&text, text.rfind("mode").unwrap() + 1),
+        });
+        let answer = project.client.request("textDocument/hover", params);
+        assert!(!answer.to_string().contains("Set to"), "{runs}: {answer}");
+    }
+}
+
+#[test]
+fn help_that_mentions_choices_lists_none() {
+    let text = "#!/usr/bin/env bash\n#USAGE arg \"<env>\" help=\"The choices\" default=\"dev\"\n\
+                #USAGE arg \"<to>\" help=\"The choices\" { choices \"a\" \"b\" }\n\
+                echo \"$usage_env\" \"$usage_to\"\n";
+    let mut project = Project::new(&[("mise-tasks/a", text)]);
+    let uri = project.uri("mise-tasks/a");
+    let mut hover = |name: &str| {
+        let at = position(text, text.rfind(name).unwrap() + 1);
+        let params = json!({ "textDocument": { "uri": uri }, "position": at });
+        project
+            .client
+            .request("textDocument/hover", params)
+            .to_string()
+    };
+    assert!(!hover("usage_env").contains("Set to"));
+    assert!(hover("usage_to").contains("Set to `` a `` or `` b ``."));
+}
+
+#[test]
+fn a_source_line_goes_above_a_change_of_folder() {
+    let text = "#!/bin/bash\nset -e\ncd \"$(dirname \"$0\")\"\nsource ./env.sh\nannounce hello\n";
+    let mut project = Project::new(&[("a.sh", text), ("env.sh", "x=1\n"), ("log.sh", LIBRARY)]);
+    project.findings("a.sh");
+    let at = position(text, text.find("announce").unwrap() + 2);
+    let finding = json!({ "range": { "start": at, "end": at } });
+    let sourced = project.fixed("a.sh", text, &finding, "Source log.sh");
+    assert!(
+        sourced.starts_with("#!/bin/bash\nset -e\n\nsource "),
+        "{sourced}"
+    );
+}
+
+#[test]
+fn scripts_that_part_are_reported_on_again() {
+    let library = "#!/bin/bash\nanounce\n";
+    let main = "#!/bin/bash\nannounce() { :; }\n. ./lib.sh\n";
+    let mut project = Project::new(&[("lib.sh", library), ("main.sh", main)]);
+    assert_eq!(project.findings("lib.sh").len(), 1);
+    let (lib_uri, main_uri) = (project.uri("lib.sh"), project.uri("main.sh"));
+    project.client.open(&main_uri, main);
+    let text = main.replace(". ./lib.sh\n", "");
+    project.client.change(&main_uri, json!([{ "text": text }]));
+    while !project.client.diagnostics(&lib_uri, 1).is_empty() {}
+
+    // Sourced again, by a file that is changed elsewhere.
+    let document = json!({ "textDocument": { "uri": main_uri } });
+    project.client.notify("textDocument/didClose", document);
+    while project.client.diagnostics(&lib_uri, 1).is_empty() {}
+    std::fs::write(
+        project.folder.path().join("main.sh"),
+        main.replace("announce", "anounce"),
+    )
+    .unwrap();
+    let changes = json!({ "changes": [{ "uri": main_uri, "type": 2 }] });
+    project
+        .client
+        .notify("workspace/didChangeWatchedFiles", changes);
+    while !project.client.diagnostics(&lib_uri, 1).is_empty() {}
+}
+
+#[test]
+fn a_search_that_stops_early_leaves_calls_alone() {
+    let folder = TempDir::new().unwrap();
+    let text = "#!/bin/bash\nannounce() { :; }\nanounce\n";
+    let uri = uri(&folder.path().join("a.sh"));
+    let settings = json!({ "shellcheckPath": "", "backgroundAnalysisMaxFiles": 0 });
+    let mut client = Client::start(client::server(), Some(folder.path()), settings);
+    client.open(&uri, text);
+    client.diagnostics(&uri, 1);
+    assert_eq!(client.diagnostics(&uri, 1), [Value::Null; 0]);
 }

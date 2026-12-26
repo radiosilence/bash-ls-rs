@@ -78,7 +78,7 @@ pub fn choices(document: &Document, name: &str) -> Option<Vec<String>> {
         .find(|argument| argument.name == name)?;
     let mut row = argument.span.start.row;
     let mut said = usage(document.line(row)?)?;
-    if !said.contains("choices") {
+    if after_choices(said).is_none() {
         if !said.ends_with('{') {
             return None;
         }
@@ -93,7 +93,7 @@ pub fn choices(document: &Document, name: &str) -> Option<Vec<String>> {
             }
         }
     }
-    let (_, listed) = said.split_once("choices")?;
+    let listed = after_choices(said)?;
     let listed = listed.split('}').next()?;
     let choices: Vec<String> = if listed.contains('"') {
         listed
@@ -128,6 +128,13 @@ pub fn marked<'l>(line: &'l str, marker: &str) -> Option<&'l str> {
             .strip_prefix(']')
     })?;
     said.starts_with(char::is_whitespace).then(|| said.trim())
+}
+
+/// What follows `choices`, but for one in quotes, as in a sentence of help.
+fn after_choices(said: &str) -> Option<&str> {
+    said.match_indices("choices")
+        .find(|(at, _)| said[..*at].matches('"').count().is_multiple_of(2))
+        .map(|(at, found)| &said[at + found.len()..])
 }
 
 /// `usage_dry_run` from `flag "-n --dry-run"`, `usage_file` from `arg "<file>"`.
