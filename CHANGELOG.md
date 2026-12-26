@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.2
+
+### Added
+
+- **Scripts with no ending are found before they are opened,** if their `#!` line names a shell, along with whatever they source. Hidden folders that hold scripts, such as `.mise/tasks`, `.githooks` and `.github`, are searched too.
+- **mise tasks know their arguments.** `$usage_version` is completed and leads to the `#USAGE` line that declares it, and ShellCheck no longer says that nothing assigns it.
+
+### Internal
+
+- **The README says how to use the server in Zed and Helix.**
+
 ## 0.2.1
 
 ### Fixed
