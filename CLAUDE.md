@@ -20,7 +20,7 @@ It needs these repository secrets. Without them a release fails rather than ship
 
 | Secret | For |
 | --- | --- |
-| `RELEASE_TOKEN` | A fine-grained token with contents and pull requests read and write here, and contents on `homebrew-tap`. A pull request opened with the workflow's own token starts no workflows |
+| `RELEASE_TOKEN` | A fine-grained token with contents and pull requests read and write here, and contents on `homebrew-tap`. A pull request opened with the workflow's own token starts no workflows. The GitHub release is made with that one, since a personal token is refused if a workflow changed on `main` meanwhile |
 | `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD` | The Developer ID Application certificate |
 | `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID` | The App Store Connect key that notarises |
 

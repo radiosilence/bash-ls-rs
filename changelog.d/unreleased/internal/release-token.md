@@ -1,0 +1,1 @@
+- **A workflow can change while a release runs.** The GitHub release is made with the workflow's own token, where a personal one was refused.
