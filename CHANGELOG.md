@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+### Fixed
+
+- **A script that sources `/dev/stdin` no longer stops the server.** It waited to read from it.
+- **Renaming a function reaches those above it that call it.** Their calls kept the old name and no longer ran.
+
 ## 0.2.0
 
 ### Added
