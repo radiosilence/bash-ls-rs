@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+
+- **Completion reads `<<<`, indented here-documents and patterns such as `^((a|b)c)$` right.** `cat <<< $HO` offered files and wrote them after what was typed. `sed -i` and `xargs -d` offer what follows them, and `find -` its tests.
+
 ## 0.4.0
 
 ### Added
