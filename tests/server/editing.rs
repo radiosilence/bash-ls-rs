@@ -278,7 +278,7 @@ fn completion_in_a_gap_is_offered_only_where_a_new_word_would_stand_alone() {
     let workspace = Workspace::new();
     let uri = workspace.write("a.sh", "");
     let mut client = workspace.client(json!({ "shellcheckPath": "" }));
-    client.open(&uri, "echo  a\necho \n");
+    client.open(&uri, "cat  a\ncat \n");
     let mut offered = |line: u32, character: u32| {
         let at = json!({ "line": line, "character": character });
         let params = json!({ "textDocument": { "uri": uri }, "position": at });
@@ -288,11 +288,72 @@ fn completion_in_a_gap_is_offered_only_where_a_new_word_would_stand_alone() {
             .unwrap()
             .is_empty()
     };
-    // After `echo ` and before another space, against the start of `a`, and at the end of a line.
+    // After `cat ` and before another space, against the start of `a`, and at the end of a line.
     assert_eq!(
-        [offered(0, 5), offered(0, 6), offered(1, 5)],
+        [offered(0, 4), offered(0, 5), offered(1, 4)],
         [true, false, true]
     );
+}
+
+/// What is offered at `▮` in each script, best first.
+fn offered(files: &[&str], scripts: &[&str]) -> Vec<Vec<String>> {
+    let workspace = Workspace::new();
+    for file in files {
+        workspace.write(file, "");
+    }
+    let uri = workspace.write("a.sh", "");
+    let mut client = workspace.client(json!({ "shellcheckPath": "" }));
+    client.open(&uri, "");
+    let mut offer = |script: &str| {
+        let before = script.split('▮').next().unwrap();
+        client.change(&uri, whole(&script.replace('▮', "")));
+        let line = before.lines().count() - 1;
+        let character = before.lines().last().unwrap().encode_utf16().count();
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+        });
+        let items = client.request("textDocument/completion", params);
+        let mut items = items.as_array().unwrap().clone();
+        let name = |item: &serde_json::Value, key: &str| item[key].as_str().map(str::to_owned);
+        items.sort_by_key(|item| name(item, "sortText").or(name(item, "label")));
+        items
+            .iter()
+            .filter_map(|item| name(item, "label"))
+            .collect()
+    };
+    scripts.iter().map(|script| offer(script)).collect()
+}
+
+#[test]
+fn what_is_offered_is_what_fits_where_it_is_typed() {
+    let files = ["config/prod.toml", "config/old/x", "read me.txt"];
+    let offers = |script: &str| offered(&files, &[script]).remove(0);
+    let known = "name=1\ngreet() { :; }\n";
+    let after = |line: &str| offers(&format!("{known}{line}▮\n"));
+    for (line, expected) in [
+        ("git ch", vec!["checkout", "cherry-pick"]),
+        ("git commit --am", vec!["--amend"]),
+        ("sudo git commit --am", vec!["--amend"]),
+        ("echo \"$na", vec!["name"]),
+        ("echo ${na", vec!["name"]),
+        ("unset na", vec!["name"]),
+        ("cat ./config/", vec!["old", "prod.toml"]),
+        ("cd config/", vec!["old"]),
+        ("cat <config/p", vec!["prod.toml"]),
+        ("x=config/p", vec!["prod.toml"]),
+        ("cat re", vec!["read me.txt"]),
+        ("trap gre", vec!["greet"]),
+        ("echo \"hello gre", vec![]),
+        ("# gre", vec![]),
+    ] {
+        assert_eq!(after(line), expected, "{line}");
+    }
+    // The project's own come before the shell's and the system's.
+    assert_eq!(after("gre").first().map(String::as_str), Some("greet"));
+    assert!(!after("echo gr").contains(&"grep".into()));
+    // A function is not the program it is named after.
+    assert_eq!(offers("git() { :; }\ngit che▮\n"), Vec::<String>::new());
 }
 
 #[test]

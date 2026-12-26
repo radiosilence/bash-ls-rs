@@ -1,0 +1,1 @@
+- **Files are completed** where a command takes them, after `>` and in assignments.

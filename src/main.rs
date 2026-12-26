@@ -2,6 +2,7 @@
 
 mod assists;
 mod checks;
+mod commands;
 mod completion;
 mod config;
 mod declarations;
@@ -22,6 +23,7 @@ mod structure;
 mod syntax;
 mod tasks;
 mod tokens;
+mod typing;
 mod values;
 mod words;
 mod workspace;

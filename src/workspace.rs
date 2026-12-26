@@ -522,17 +522,6 @@ pub fn word_at(document: &Document, point: Point) -> Option<String> {
     (node.child_count() == 0 && !word.is_empty()).then(|| word.to_owned())
 }
 
-/// The name of the command around `point`.
-pub fn command_at(document: &Document, point: Point) -> Option<String> {
-    let node = document.node_at(point)?;
-    let command = std::iter::successors(Some(node), tree_sitter::Node::parent)
-        .find(|node| node.kind() == "command")?;
-    let name = command
-        .named_child(0)
-        .filter(|name| name.kind() == "command_name")?;
-    Some(document.source(name).trim().to_owned())
-}
-
 pub fn is_variable(document: &Document, point: Point) -> bool {
     rename::target(document, point).is_some_and(|target| target.kind == Kind::Variable)
 }

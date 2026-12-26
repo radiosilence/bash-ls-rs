@@ -22,6 +22,7 @@ indexmap = "2"
 lsp-server = "0.10"
 # The last version whose URIs are `url::Url`, which converts to and from file paths.
 lsp-types = "0.95"
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,6 +41,13 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
+
+# Unoptimised, the C in these is slow enough to hide what this crate's own code costs.
+[profile.dev.package.tree-sitter]
+opt-level = 3
+
+[profile.dev.package.tree-sitter-bash]
+opt-level = 3
 
 [profile.release]
 strip = true

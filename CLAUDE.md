@@ -45,18 +45,20 @@ One loop in `src/server.rs` owns every script, parses it and answers from it. Wh
 - `assists.rs`: refactoring. `structure.rs`, `tokens.rs`: folds, selections, the outline as a tree, and colours.
 - `workspace.rs`, `sourcing.rs`, `discovery.rs`: every known script, what sources what, and the search for unopened ones.
 - `shellcheck/`, `shfmt.rs`, `words.rs`, `process.rs`: the programs it runs.
-- `completion.rs`, `config.rs`, `shebang.rs`: completion, settings and which shell a script is for.
+- `completion.rs`, `typing.rs`, `commands.rs`: completion, where in a command something is typed, and what well-known commands take. `config.rs`, `shebang.rs`: settings, and which shell a script is for.
+- `commands.bin`: Fig's descriptions of commands, made by `tools/commands.mjs` from the `build` folder of the npm package `@withfig/autocomplete` 2.692.3. The descriptions are programs, so run it where they can do no harm: `node --permission --allow-fs-read=<package> --allow-fs-read=<script> --allow-fs-write=<output>`.
 - `tasks.rs`: where mise keeps file tasks, and the arguments they declare. `mise.rs`: the tasks `mise run` can run.
 
 ## Invariants
 
 - **An edit is linted at once.** Nothing waits for a pause in typing: the run an edit replaces is killed, its children included, and its result is never published.
-- **A script is parsed afresh after each edit.** That takes about 11 ms for 2,000 lines, and cannot drift from the text as reusing the old tree can.
-- **What bash-language-server answers is answered alike**, but for references and highlights, unless `DIFFERENCES` in `tests/server/reference.rs` gives the reason. An entry that no longer differs fails too.
+- **A script is parsed afresh after each edit.** That takes about 11 ms for 2,000 lines, and cannot drift from the text as reusing the old tree can. Reusing it saves about 7% of an edit.
+- **What bash-language-server answers is answered alike**, but for references and highlights, and completions that do not fit where they are asked for, unless `DIFFERENCES` in `tests/server/reference.rs` gives the reason. An entry that no longer differs fails too.
 - **Settings keep bash-language-server's names and variables**, so an editor set up for it needs no change.
 - **A program that is missing or fails costs only its own feature.**
 - **A refactoring that might change what a script does is not offered.** `tests/server/analysis.rs` runs each script before and after. The exception is splitting `local x=$(…)`, whose purpose is that a failure is no longer hidden.
 - **A diagnostic of this server's own is certain, or is not given.** `checks.rs` gives up on a script as soon as something in it could make the finding wrong. What ShellCheck reports is left to it.
 - **A script can be part of another file.** kakehashi then gives it an empty first line and its indentation there, so an edit goes on a line the script has, indented like it.
+- **A key costs a few milliseconds.** Completion runs no program for a command it knows, and unpacks only that command's description.
 - **ShellCheck's rules are never copied here.** It is GPL and this is MIT; it stays a program that is run.
 - **The release archive names are a contract with whatever downloads them**: `bash-ls-rs-<target>.tar.gz`, or `.zip` on Windows.

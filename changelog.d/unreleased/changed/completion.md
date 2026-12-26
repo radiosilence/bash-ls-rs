@@ -1,0 +1,1 @@
+- **Completion offers what fits.** Only variables after `$`, only commands where one goes, nothing in comments and prose, and what your scripts declare first.

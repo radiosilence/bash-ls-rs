@@ -276,10 +276,10 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
     let places: BTreeSet<_> = reference.keys().chain(answers.keys()).collect();
     for place in places {
         let (theirs, ours) = (reference.get(place), answers.get(place));
-        if theirs == ours {
+        let (script, method, at) = place;
+        if theirs == ours || *method == "textDocument/completion" && is_part(ours, theirs) {
             continue;
         }
-        let (script, method, at) = place;
         if let Some(known) = DIFFERENCES.iter().find(|known| {
             known.0.contains(&name) && (known.1, known.2, known.3) == (script, method, at)
         }) {
@@ -309,6 +309,18 @@ fn check(name: &str, answers: &BTreeMap<String, Answers>) {
         expected.is_empty(),
         "these no longer differ, so DIFFERENCES should not list them: {expected:#?}"
     );
+}
+
+/// Whether the completions differ only as they are meant to. bash-language-server offers the same
+/// anywhere, and this server only what fits: no function after `$`, and no variable in a comment.
+/// Inside a word, it offers only that word, and this server all that begin as it does up to there.
+fn is_part(ours: Option<&&str>, theirs: Option<&&str>) -> bool {
+    let items = |answer: Option<&&str>| -> Vec<Value> {
+        answer.map_or(Vec::new(), |answer| serde_json::from_str(answer).unwrap())
+    };
+    let (ours, theirs) = (items(ours), items(theirs));
+    let has_all = |all: &[Value], some: &[Value]| some.iter().all(|item| all.contains(item));
+    has_all(&theirs, &ours) || !theirs.is_empty() && has_all(&ours, &theirs)
 }
 
 type Place<'a> = (&'a str, &'a str, &'a str);
