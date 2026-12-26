@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use lsp_types::{Position, Range, TextDocumentContentChangeEvent};
-use tree_sitter::{Node, Point, Tree};
+use tree_sitter::{InputEdit, Node, Point, Tree};
 
 use crate::declarations::{self, Symbol};
 use crate::functions;
@@ -51,7 +51,11 @@ pub struct Document {
 
 impl Document {
     pub fn new(text: String) -> Self {
-        let tree = syntax::parse(&text);
+        Self::parsed(text, None)
+    }
+
+    fn parsed(text: String, old: Option<&Tree>) -> Self {
+        let tree = syntax::parse(&text, old);
         let mut document = Self {
             lines: line_starts(&text),
             text,
@@ -201,10 +205,17 @@ impl Document {
             text: self.text.clone(),
             lines: self.lines.clone(),
         };
+        let mut tree = Some(self.tree.clone());
         for change in changes {
             match change.range {
-                Some(range) => text.replace(range, &change.text),
+                Some(range) => {
+                    let edit = text.replace(range, &change.text);
+                    if let Some(tree) = &mut tree {
+                        tree.edit(&edit);
+                    }
+                }
                 None => {
+                    tree = None;
                     text = Text {
                         lines: line_starts(&change.text),
                         text: change.text,
@@ -212,7 +223,7 @@ impl Document {
                 }
             }
         }
-        Self::new(text.text)
+        Self::parsed(text.text, tree.as_ref())
     }
 }
 
@@ -223,10 +234,29 @@ struct Text {
 }
 
 impl Text {
-    fn replace(&mut self, range: Range, with: &str) {
-        let (start, end) = (self.offset(range.start), self.offset(range.end));
-        self.text.replace_range(start..end.max(start), with);
+    fn replace(&mut self, range: Range, with: &str) -> InputEdit {
+        let start = self.offset(range.start);
+        let end = self.offset(range.end).max(start);
+        let (start_position, old_end_position) = (self.point(start), self.point(end));
+        self.text.replace_range(start..end, with);
         self.lines = line_starts(&self.text);
+        let new_end = start + with.len();
+        InputEdit {
+            start_byte: start,
+            old_end_byte: end,
+            new_end_byte: new_end,
+            start_position,
+            old_end_position,
+            new_end_position: self.point(new_end),
+        }
+    }
+
+    fn point(&self, offset: usize) -> Point {
+        let row = self.lines.partition_point(|line| *line <= offset) - 1;
+        Point {
+            row,
+            column: offset - self.lines[row],
+        }
     }
 
     fn offset(&self, position: Position) -> usize {
@@ -295,5 +325,77 @@ mod tests {
             change(at(1, 0, 2, 4), "x"),
         ]);
         assert_eq!(edited.text(), "echo one\nx b\n");
+    }
+
+    /// Deletes, types and pastes in a real script, one edit upon another, and compares each tree
+    /// with that of the same text read afresh.
+    #[test]
+    fn an_edited_script_has_the_tree_it_would_have_if_read_afresh() {
+        let pieces = [
+            "n",
+            " ",
+            "\n",
+            "\"",
+            "'",
+            "$(",
+            ")",
+            "{",
+            "}",
+            "if x; then\n",
+            "fi\n",
+            "é😀",
+            "<<EOF\na $b\nEOF\n",
+            "EOF",
+            "#",
+            "f() { :; }\n",
+            "case $a in\n",
+            ";;",
+            "`",
+            "\\",
+            "((",
+        ];
+        let script = include_str!("../tests/fixtures/install.sh");
+        let mut seed = 7_u64;
+        let mut random = |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap() % below
+        };
+        let (mut different, mut valid) = (Vec::new(), 0);
+        for _ in 0..60 {
+            let mut document = Document::new(script.into());
+            for _ in 0..5 {
+                let mut start = random(document.text().len() + 1);
+                let mut end = (start + random(12) * random(2)).min(document.text().len());
+                while !document.text().is_char_boundary(start) {
+                    start -= 1;
+                }
+                while !document.text().is_char_boundary(end) {
+                    end += 1;
+                }
+                let span = Span {
+                    start: document.point_at(start),
+                    end: document.point_at(end),
+                };
+                let text = pieces[random(pieces.len())];
+                document = document.edited(vec![TextDocumentContentChangeEvent {
+                    range: Some(document.range(span)),
+                    range_length: None,
+                    text: text.into(),
+                }]);
+                let afresh = Document::new(document.text().into());
+                let (edited, afresh) = (document.root(), afresh.root());
+                // Where the syntax is broken, what the grammar makes of it is a guess either way.
+                if edited.has_error() != afresh.has_error()
+                    || !afresh.has_error() && edited.to_sexp() != afresh.to_sexp()
+                {
+                    different.push(text);
+                }
+                valid += usize::from(!afresh.has_error());
+            }
+        }
+        assert_eq!(different, Vec::<&str>::new());
+        assert!(valid > 50, "only {valid} of the scripts were valid");
     }
 }

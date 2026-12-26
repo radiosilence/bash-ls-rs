@@ -163,7 +163,7 @@ pub fn fix_all(
     for (range, new) in placed {
         text.replace_range(range, new);
     }
-    if !document.root().has_error() && syntax::parse(&text).root_node().has_error() {
+    if !document.root().has_error() && syntax::parse(&text, None).root_node().has_error() {
         return None;
     }
     (!edits.is_empty()).then(|| {

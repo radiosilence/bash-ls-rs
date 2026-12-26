@@ -1,0 +1,1 @@
+- **Typing takes less work.** Only what an edit changes is parsed again, rather than the whole script.

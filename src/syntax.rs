@@ -10,13 +10,15 @@ pub fn language() -> Language {
     tree_sitter_bash::LANGUAGE.into()
 }
 
-pub fn parse(text: &str) -> Tree {
+/// `old` is the tree of the text before it was edited, told of each edit, which saves reading again
+/// what did not change.
+pub fn parse(text: &str, old: Option<&Tree>) -> Tree {
     let mut parser = Parser::new();
     parser
         .set_language(&language())
         .expect("the grammar's ABI is one this tree-sitter reads");
     parser
-        .parse(text, None)
+        .parse(text, old)
         .expect("a parser with a language and no cancellation returns a tree")
 }
 
