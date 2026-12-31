@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2
+
+### Internal
+
+- **One formatting check before a push.** The Claude Code hook that ran before a push is gone, because hk's pre-push hook checks the formatting whoever pushes.
+- **Cargo dependencies updated.** `miniz_oxide`, `similar`, `toml`.
+
 ## 0.4.1
 
 ### Fixed
